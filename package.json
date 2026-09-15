@@ -1,0 +1,19 @@
+{
+  "name": "lead-scraper",
+  "version": "1.0.0",
+  "description": "Cold-Call Lead-Listen-Generator ueber Google Places API (Text Search New)",
+  "main": "index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node index.js",
+    "dry-run": "node index.js --dry-run",
+    "interactive": "node index.js --interactive",
+    "web": "node server.js",
+    "seed-from-master": "node seedFromMaster.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "exceljs": "^4.4.0",
+    "node-fetch": "^2.7.0"
+  }
+}
