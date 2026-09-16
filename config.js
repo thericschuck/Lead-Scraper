@@ -159,6 +159,20 @@ module.exports = {
   // bzw. "Cooldown ignorieren" (Web-UI) pro Lauf übersteuerbar.
   queryCooldownDays: 30,
 
+  // Qualitätsfilter, angewendet auf die "neu"-Liste kurz vor dem Excel-Export
+  // (in src/runScrape.js) - betrifft NUR was exportiert wird, nicht was als
+  // "gesehen" im Seen-Store landet (die Cross-Run-Dedupe bleibt unverändert
+  // auf allen gefundenen Treffern). Pro Lauf über --include-closed (CLI)
+  // bzw. die Web-UI-Felder übersteuerbar.
+  //
+  // Kein Mindest-Bewertungsfilter mehr - stattdessen wird in der Web-UI
+  // direkt nach Bewertungsanzahl sortiert (server.js, thRating).
+
+  // Betriebe mit businessStatus CLOSED_PERMANENTLY/CLOSED_TEMPORARILY aus dem
+  // Export ausschließen (Places API findet sie weiterhin, sie sind einfach
+  // keine sinnvollen Cold-Call-Ziele).
+  excludeClosedBusinesses: true,
+
   apiKey: process.env.GOOGLE_PLACES_API_KEY,
 
   // Master-Akquise-Datei, aus der seedFromMaster.js bereits bekannte

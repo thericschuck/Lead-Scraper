@@ -10,6 +10,7 @@ async function main() {
   const isDryRun = process.argv.includes("--dry-run");
   const isInteractive = process.argv.includes("--interactive");
   const isForce = process.argv.includes("--force");
+  const includeClosed = process.argv.includes("--include-closed");
 
   const settings = isInteractive
     ? await runWizard(config)
@@ -20,7 +21,12 @@ async function main() {
       };
 
   await runScrape(
-    { ...settings, dryRun: isDryRun, force: isForce },
+    {
+      ...settings,
+      dryRun: isDryRun,
+      force: isForce,
+      excludeClosedBusinesses: !includeClosed,
+    },
     { log: (msg) => console.log(msg) }
   );
 }

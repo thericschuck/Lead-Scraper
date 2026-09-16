@@ -24,6 +24,21 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+// Pro Lauf ein eigener Dateiname (statt config.outputFile fix zu überschreiben) -
+// verhindert zum einen, dass frühere Läufe verloren gehen, zum anderen den
+// EBUSY/EPERM-Fehler, wenn die vorherige Excel gerade in Excel geöffnet ist
+// (Windows sperrt geöffnete Dateien exklusiv gegen Überschreiben).
+function timestampedOutputPath() {
+  const ext = path.extname(config.outputFile) || ".xlsx";
+  const base = path.basename(config.outputFile, ext);
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const stamp =
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
+    `_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
+  return path.join(config.outputDir, `${base}_${stamp}${ext}`);
+}
+
 /**
  * @param {{branchen: string[], staedte: string[], radiusKm: number, dryRun?: boolean, force?: boolean}} settings
  *   force: ignoriert den Cooldown und fragt jede Kombination erneut ab.
@@ -36,6 +51,10 @@ async function runScrape(settings, { log }) {
   const radiusKm = settings.radiusKm;
   const dryRun = !!settings.dryRun;
   const force = !!settings.force;
+  const excludeClosedBusinesses =
+    settings.excludeClosedBusinesses !== undefined
+      ? !!settings.excludeClosedBusinesses
+      : config.excludeClosedBusinesses !== false;
 
   if (!branchen.length || !staedte.length) {
     throw new Error("Mindestens eine Branche und ein Ort werden gebraucht.");
@@ -189,8 +208,27 @@ async function runScrape(settings, { log }) {
   log(`Bereits bekannt (übersprungen): ${bekannt}`);
   log(`Neu:                            ${neu.length}`);
 
-  const outputPath = path.join(config.outputDir, config.outputFile);
-  await exportToExcel(neu, outputPath);
+  // Qualitätsfilter: wirkt nur auf den Export, der Seen-Store oben hat alle
+  // gefundenen Treffer schon als "gesehen" vermerkt (Cross-Run-Dedupe bleibt
+  // unabhängig davon, was hier rausgefiltert wird).
+  const qualified = neu.filter((entry) => {
+    const p = entry.place;
+    if (
+      excludeClosedBusinesses &&
+      (p.businessStatus === "CLOSED_PERMANENTLY" ||
+        p.businessStatus === "CLOSED_TEMPORARILY")
+    ) {
+      return false;
+    }
+    return true;
+  });
+  const gefiltert = neu.length - qualified.length;
+  if (gefiltert > 0) {
+    log(`Durch Qualitätsfilter raus:    ${gefiltert} (geschlossen)`);
+  }
+
+  const outputPath = timestampedOutputPath();
+  await exportToExcel(qualified, outputPath);
 
   log(`\n✅ Fertig! Neue Leads geschrieben nach: ${outputPath}`);
   log(`   Seen-Store aktualisiert (${seenStore.STORE_FILE}), Lauf #${store.runs}.`);
@@ -202,9 +240,9 @@ async function runScrape(settings, { log }) {
     rawCount: allEntries.length,
     dedupedCount: deduped.length,
     neuCount: neu.length,
+    qualifiedCount: qualified.length,
     bekanntCount: bekannt,
     outputPath,
-    leads: neu,
   };
 }
 

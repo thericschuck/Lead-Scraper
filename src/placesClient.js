@@ -23,6 +23,10 @@ async function searchText(query, apiKey, maxResults = 20, circle = null) {
     maxResultCount: maxResults,
     languageCode: "de",
     regionCode: "DE",
+    // Firmen mit businessStatus FUTURE_OPENING (bald eröffnend) sind sonst
+    // per Default rausgefiltert - für Kaltakquise ein sehr heißer Lead-Typ
+    // (brauchen eine Website noch VOR der Eröffnung), deshalb immer mit an.
+    includeFutureOpeningBusinesses: true,
   };
 
   if (circle) {
@@ -42,7 +46,12 @@ async function searchText(query, apiKey, maxResults = 20, circle = null) {
         "Content-Type": "application/json",
         "X-Goog-Api-Key": apiKey,
         // FieldMask hält die Kosten niedrig: wir holen nur, was wir brauchen.
-        // "Essentials + Pro" Felder - siehe Preisliste der Places API (New).
+        // nationalPhoneNumber/internationalPhoneNumber/websiteUri/businessStatus
+        // lösen bereits die teurere "Enterprise"-Stufe aus (siehe Preis-Kommentar
+        // in runScrape.js) - googleMapsUri/primaryTypeDisplayName/openingDate
+        // liegen in derselben oder einer niedrigeren Stufe und kosten dadurch
+        // nichts extra (die "Enterprise + Atmosphere"-Stufe mit editorialSummary/
+        // generativeSummary/reviewSummary wäre nochmal teurer, bewusst nicht drin).
         "X-Goog-FieldMask": [
           "places.id",
           "places.displayName",
@@ -54,6 +63,9 @@ async function searchText(query, apiKey, maxResults = 20, circle = null) {
           "places.userRatingCount",
           "places.businessStatus",
           "places.types",
+          "places.googleMapsUri",
+          "places.primaryTypeDisplayName",
+          "places.openingDate",
         ].join(","),
       },
       body: JSON.stringify(body),

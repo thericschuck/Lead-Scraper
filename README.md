@@ -55,9 +55,11 @@ npm run dry-run
 npm start
 ```
 
-Nutzt die Vorgaben aus `config.js`. Ergebnis liegt danach in `output/leads.xlsx` mit
-drei Tabs — enthält **nur neue** Leads, die weder in einem früheren Lauf noch (nach
-`seed-from-master`) in der Akquise-Master-Datei vorkamen:
+Nutzt die Vorgaben aus `config.js`. Ergebnis liegt danach als eigene, zeitgestempelte
+Datei in `output/` (z.B. `leads_2026-09-16_14-32-05.xlsx` — jeder Lauf schreibt eine
+neue Datei statt die vorherige zu überschreiben) mit drei Tabs — enthält **nur neue**
+Leads, die weder in einem früheren Lauf noch (nach `seed-from-master`) in der
+Akquise-Master-Datei vorkamen:
 - **Ohne Website (Prio)** — die heißesten Leads für dich
 - **Mit Website** — falls du die trotzdem sehen willst
 - **Übersicht** — Zahlen zum Lauf
@@ -85,8 +87,8 @@ npm run web
 Dann [http://localhost:3000](http://localhost:3000) öffnen. Die Felder sind mit den
 Werten aus `config.js` vorausgefüllt und lassen sich vor dem Start überschreiben. Ein
 Häkchen bei "Dry-Run" zeigt nur die Query-Vorschau + Kostenschätzung, ohne echte
-API-Calls. Nach einem echten Lauf steht das Ergebnis über den Link "leads.xlsx
-herunterladen" bereit.
+API-Calls. Nach einem echten Lauf steht das Ergebnis über den Download-Link bereit
+(immer die zuletzt geschriebene Datei aus `output/`).
 
 ## Cross-Run-Dedupe (Seen-Store)
 

@@ -14,7 +14,17 @@ Webdesign), gruppiert nach Branche × Stadt. Datenquelle: Google Places API
 ## Architektur
 ```
 config.js             -> Branchen/Städte/Limits/Radius, einzige Stelle für Defaults
-src/placesClient.js    -> reiner API-Call (Text Search + optionaler Umkreis/circle), kein Business-Logic
+src/placesClient.js    -> reiner API-Call (Text Search + optionaler Umkreis/circle), kein Business-Logic.
+                          FieldMask holt neben den Kernfeldern auch googleMapsUri/
+                          primaryTypeDisplayName/openingDate - alle in derselben "Enterprise"-
+                          Preisstufe wie die ohnehin schon nötigen Telefon/Website/Status-Felder,
+                          kosten also nichts extra (Preisstufe wird vom teuersten angefragten Feld
+                          bestimmt, siehe Kommentar in runScrape.js). includeFutureOpeningBusinesses:
+                          true holt zusätzlich Firmen mit businessStatus FUTURE_OPENING (bald
+                          eröffnend, noch nicht in Betrieb) - für Kaltakquise ein sehr heißer
+                          Lead-Typ, sonst per API-Default ausgeblendet. Bewusst NICHT drin:
+                          editorialSummary/generativeSummary/reviewSummary (KI-Zusammenfassungen) -
+                          lösen die noch teurere "Enterprise + Atmosphere"-Stufe aus (+~14%).
 src/geocode.js         -> Ort -> Lat/Lng (Google Geocoding API), lokal gecacht in data/geocode-cache.json
 src/dedupe.js          -> dedupliziert über place_id, merged Branchen bei Überlappung (pro Lauf)
 src/seenStore.js       -> persistenter JSON-Store (data/seen-leads.json): merkt sich place_id +
@@ -29,7 +39,38 @@ src/runScrape.js       -> die eigentliche Pipeline (Cooldown-Check -> Geocoding 
 src/exportExcel.js      -> Excel-Struktur (3 Sheets: Ohne Website / Mit Website / Übersicht)
 index.js               -> CLI-Einstieg: Wizard oder config.js -> runScrape(). Flags: --dry-run, --interactive
 server.js              -> lokale Web-UI (nur Node's "http", kein Express/keine neue Library):
-                          Formular -> POST /run streamt Live-Log -> /download liefert die xlsx
+                          Formular -> POST /run streamt Live-Log -> /download liefert die xlsx.
+                          Branchen/Orte-Felder sind durchsuchbare Multi-Select-Comboboxen (vanilla JS,
+                          kein Library), gefüttert aus public/data/*.json; Auswahl landet als
+                          kommagetrennter String in einem Hidden-Input - Formular-Submit unverändert.
+                          Web-UI zeigt außerdem den zuletzt exportierten Stand direkt als Tabelle
+                          (GET /leads.json liest die neueste Datei im output-Ordner zurück, siehe
+                          getLatestOutputFile) inkl. Sortierung nach
+                          Bewertungsanzahl und optionalem Website-Gesundheitscheck (POST
+                          /check-websites, streamt NDJSON, nutzt src/websiteCheck.js).
+                          Umskinnbar per Theme (THEMES-Objekt + renderForm(theme)): GET / -> Schuck-
+                          Branding, GET /mysales -> Demo-Ansicht im Markenstil von MySales Consulting
+                          (Farben/Fonts/Logo 1:1 von mysales-consulting.de übernommen, eigene
+                          Branchen-/Orte-Vorauswahl für deren Zielgruppe). Backend/Scrape-Logik ist für
+                          alle Themes identisch - ein neues Theme heißt: neuer THEMES-Eintrag + Route,
+                          kein Duplikat der Seite. Sternenhintergrund-Palette wird pro Theme aus der
+                          Akzentfarbe abgeleitet (deriveStarPalette), nicht hart codiert.
+src/websiteCheck.js    -> leichter HTTP-Check einer einzelnen Lead-Website (erreichbar? Statuscode?
+                          Ladezeit? Mobile-Viewport-Tag? Park-/Baustellenseiten-Muster?) - nur die
+                          eigene Website des Leads, kein Scraping fremder Plattformen. Nur auf Abruf
+                          in der Web-UI, läuft nicht automatisch bei jedem Scrape-Lauf mit.
+public/data/branchen-typen.json -> vollständige Google Places API "Table A"-Typenliste, ins Deutsche
+                          übersetzt, gruppiert nach Kategorie - Datenquelle für die Branchen-Combobox.
+                          Geographical Areas/Natural Features (Table A) und ganz Table B bewusst
+                          ausgeschlossen (Adress-/Geocoding-Komponenten, keine Geschäftskategorien).
+                          Regenerieren nur bei Bedarf (Google ändert die Typenliste selten) - Quelle:
+                          developers.google.com/maps/documentation/places/web-service/place-types
+public/data/gemeinden.json -> alle ~10.900 deutschen Gemeinden (Name, Bundesland, PLZ) aus dem
+                          amtlichen Destatis-Gemeindeverzeichnis (GV100AD) - Datenquelle für die
+                          Orte-Combobox. Wird quartalsweise von Destatis aktualisiert; bei Bedarf neu
+                          generieren (aktuelle Quartalsausgabe unter destatis.de/.../GVAuszugQ/
+                          herunterladen, mit exceljs parsen: Satzart "60" = Gemeinde-Zeile mit
+                          vollständigen Daten, "10" = Bundesland-Kopfzeile für die Zuordnung).
 seedFromMaster.js       -> einmaliger Import: Akquise-Master-Datei -> Seen-Store (npm run seed-from-master)
 ```
 

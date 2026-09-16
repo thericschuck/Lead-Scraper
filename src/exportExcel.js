@@ -6,26 +6,54 @@ const fs = require("fs");
 const HEADER = [
   { header: "Firma", key: "firma", width: 32 },
   { header: "Branche(n)", key: "branchen", width: 28 },
+  { header: "Google-Kategorie", key: "kategorie", width: 26 },
   { header: "Stadt (Suchkontext)", key: "stadt", width: 20 },
   { header: "Adresse", key: "adresse", width: 38 },
   { header: "Telefon", key: "telefon", width: 18 },
   { header: "Website", key: "website", width: 32 },
-  { header: "Google Rating", key: "rating", width: 12 },
-  { header: "Anzahl Bewertungen", key: "ratingCount", width: 16 },
-  { header: "Status", key: "status", width: 20 },
-  { header: "Call-Status", key: "callStatus", width: 16 },
-  { header: "Notizen", key: "notizen", width: 40 },
+  { header: "Google Maps", key: "googleMaps", width: 16 },
+  { header: "Google Rating", key: "rating", width: 14, style: { numFmt: "0.0" } },
+  { header: "Anzahl Bewertungen", key: "ratingCount", width: 18, style: { numFmt: "0" } },
+  { header: "Status", key: "status", width: 18 },
+  { header: "Eröffnung", key: "eroeffnung", width: 14 },
 ];
 
-function styleSheet(sheet) {
+// Spalten, die als Zahl/Kurzwert eher zentriert als linksbündig wirken.
+const CENTERED_KEYS = new Set(["googleMaps", "rating", "ratingCount", "status", "eroeffnung"]);
+
+const THIN_BORDER = { style: "thin", color: { argb: "FFD9DDE3" } };
+const CELL_BORDER = {
+  top: THIN_BORDER,
+  left: THIN_BORDER,
+  bottom: THIN_BORDER,
+  right: THIN_BORDER,
+};
+const ZEBRA_FILL = {
+  type: "pattern",
+  pattern: "solid",
+  fgColor: { argb: "FFF4F6F8" },
+};
+
+function cellAlignment(key) {
+  return CENTERED_KEYS.has(key)
+    ? { horizontal: "center", vertical: "middle" }
+    : { vertical: "middle" };
+}
+
+function styleHeader(sheet) {
   sheet.columns = HEADER;
-  sheet.getRow(1).font = { bold: true };
-  sheet.getRow(1).fill = {
+  const headerRow = sheet.getRow(1);
+  headerRow.height = 20;
+  headerRow.font = { bold: true, color: { argb: "FFFFFFFF" } };
+  headerRow.fill = {
     type: "pattern",
     pattern: "solid",
     fgColor: { argb: "FF1E2A38" },
   };
-  sheet.getRow(1).font = { bold: true, color: { argb: "FFFFFFFF" } };
+  headerRow.eachCell((cell, colNumber) => {
+    cell.border = CELL_BORDER;
+    cell.alignment = cellAlignment(HEADER[colNumber - 1]?.key);
+  });
   sheet.autoFilter = {
     from: "A1",
     to: `${String.fromCharCode(64 + HEADER.length)}1`,
@@ -33,20 +61,60 @@ function styleSheet(sheet) {
   sheet.views = [{ state: "frozen", ySplit: 1 }];
 }
 
+// Zebra-Streifen, Zellränder, Zentrierung der Zahlenspalten und konsistente
+// Zeilenhöhe - läuft nach addRows(), weil erst dann sheet.rowCount stimmt.
+function styleDataRows(sheet) {
+  for (let i = 2; i <= sheet.rowCount; i++) {
+    const row = sheet.getRow(i);
+    row.height = 18;
+    const isEven = i % 2 === 0;
+    row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
+      cell.border = CELL_BORDER;
+      cell.alignment = cellAlignment(HEADER[colNumber - 1]?.key);
+      if (isEven) cell.fill = ZEBRA_FILL;
+    });
+  }
+}
+
+// Sortiert absteigend nach Anzahl Bewertungen (etablierte Firmen zuerst,
+// gleiche Konvention wie dedupe.js) - Rating und Firmenname als Tiebreaker.
+function sortByRating(entries) {
+  return [...entries].sort((a, b) => {
+    const countDiff = (b.place.userRatingCount || 0) - (a.place.userRatingCount || 0);
+    if (countDiff !== 0) return countDiff;
+    const ratingDiff = (b.place.rating || 0) - (a.place.rating || 0);
+    if (ratingDiff !== 0) return ratingDiff;
+    return (a.place.displayName?.text || "").localeCompare(
+      b.place.displayName?.text || ""
+    );
+  });
+}
+
+// openingDate ist nur bei businessStatus FUTURE_OPENING befüllt (bald
+// eröffnende Firma, noch nicht regulär in Betrieb) - siehe placesClient.js.
+function formatOpeningDate(d) {
+  if (!d || !d.year) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.day)}.${pad(d.month)}.${d.year}`;
+}
+
 function toRow(entry) {
   const p = entry.place;
+  const website = p.websiteUri || "";
+  const googleMapsUri = p.googleMapsUri || "";
   return {
     firma: p.displayName?.text || "(kein Name)",
     branchen: (entry.branchen || [entry.branche]).join(", "),
+    kategorie: p.primaryTypeDisplayName?.text || "",
     stadt: entry.stadt,
     adresse: p.formattedAddress || "",
     telefon: p.nationalPhoneNumber || p.internationalPhoneNumber || "",
-    website: p.websiteUri || "",
+    website: website ? { text: website, hyperlink: website } : "",
+    googleMaps: googleMapsUri ? { text: "Karte öffnen", hyperlink: googleMapsUri } : "",
     rating: p.rating || "",
     ratingCount: p.userRatingCount || 0,
-    status: p.websiteUri ? "Hat Website" : "KEINE Website",
-    callStatus: "Offen",
-    notizen: "",
+    status: website ? "Hat Website" : "KEINE Website",
+    eroeffnung: formatOpeningDate(p.openingDate),
   };
 }
 
@@ -59,16 +127,18 @@ async function exportToExcel(entries, outputPath) {
   workbook.creator = "Schuck Webdesign - Lead Scraper";
   workbook.created = new Date();
 
-  const ohneWebsite = entries.filter((e) => !e.place.websiteUri);
-  const mitWebsite = entries.filter((e) => e.place.websiteUri);
+  const ohneWebsite = sortByRating(entries.filter((e) => !e.place.websiteUri));
+  const mitWebsite = sortByRating(entries.filter((e) => e.place.websiteUri));
 
   const sheetOhne = workbook.addWorksheet("Ohne Website (Prio)");
-  styleSheet(sheetOhne);
+  styleHeader(sheetOhne);
   sheetOhne.addRows(ohneWebsite.map(toRow));
+  styleDataRows(sheetOhne);
 
   const sheetMit = workbook.addWorksheet("Mit Website");
-  styleSheet(sheetMit);
+  styleHeader(sheetMit);
   sheetMit.addRows(mitWebsite.map(toRow));
+  styleDataRows(sheetMit);
 
   const summary = workbook.addWorksheet("Übersicht");
   summary.columns = [
@@ -87,4 +157,44 @@ async function exportToExcel(entries, outputPath) {
   await workbook.xlsx.writeFile(outputPath);
 }
 
-module.exports = { exportToExcel, toRow };
+/**
+ * Liest eine zuvor mit exportToExcel geschriebene Datei wieder ein (Sheets
+ * "Ohne Website (Prio)" + "Mit Website") und gibt sie als Array von Row-
+ * Objekten zurück - dieselbe Form, die toRow() liefert. Genutzt von der
+ * Web-UI, damit /leads.json auch ohne einen frischen Lauf im selben
+ * Prozess den zuletzt exportierten Stand zeigen kann (die Datei ist die
+ * Quelle der Wahrheit, kein separater In-Memory-Zustand nötig).
+ */
+async function readLeadsFromExcel(filePath) {
+  if (!fs.existsSync(filePath)) return [];
+
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.readFile(filePath);
+
+  const keys = HEADER.map((h) => h.key);
+  const rows = [];
+
+  for (const sheetName of ["Ohne Website (Prio)", "Mit Website"]) {
+    const sheet = workbook.getWorksheet(sheetName);
+    if (!sheet) continue;
+
+    sheet.eachRow((row, rowNumber) => {
+      if (rowNumber === 1) return; // Header-Zeile
+      const values = row.values; // 1-indexiert, values[0] ist leer
+      const entry = {};
+      keys.forEach((key, i) => {
+        // Website/Google Maps stehen als Hyperlink-Objekt ({text, hyperlink})
+        // in der Zelle - die echte URL (hyperlink) ist der nützlichere Wert,
+        // "Karte öffnen" o.ä. als reiner Anzeigetext wäre für Konsumenten nutzlos.
+        const raw = values[i + 1];
+        entry[key] =
+          raw && typeof raw === "object" ? raw.hyperlink ?? raw.text ?? "" : raw ?? "";
+      });
+      rows.push(entry);
+    });
+  }
+
+  return rows;
+}
+
+module.exports = { exportToExcel, toRow, readLeadsFromExcel };
