@@ -15,7 +15,7 @@ const HEADER = [
   { header: "Google Rating", key: "rating", width: 14, style: { numFmt: "0.0" } },
   { header: "Anzahl Bewertungen", key: "ratingCount", width: 18, style: { numFmt: "0" } },
   { header: "Status", key: "status", width: 18 },
-  { header: "Eröffnung", key: "eroeffnung", width: 14 },
+  { header: "Eröffnet demnächst", key: "eroeffnung", width: 20 },
 ];
 
 // Spalten, die als Zahl/Kurzwert eher zentriert als linksbündig wirken.

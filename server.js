@@ -468,6 +468,9 @@ function renderForm(theme) {
   }
   .badge.no-site { background: var(--accent-soft); color: var(--accent-text); }
   .badge.has-site { background: rgba(255,255,255,0.09); color: var(--text-muted); }
+  .badge.future-opening { background: var(--accent-soft); color: var(--accent-text); }
+  td.maps a { color: var(--text-muted); text-decoration: none; }
+  td.maps a:hover { color: var(--accent); }
   .badge.check-pending { background: rgba(255,255,255,0.06); color: var(--text-faint); }
   .badge.check-checking { background: rgba(255,255,255,0.06); color: var(--text-muted); }
   .badge.check-gut { background: var(--status-gut-bg); color: var(--status-gut-text); }
@@ -594,8 +597,10 @@ ${theme.showStars ? `<canvas id="stars" aria-hidden="true"></canvas>
           <th>Stadt</th>
           <th>Telefon</th>
           <th>Website</th>
+          <th>Karte</th>
           <th class="sortable" data-key="ratingCount" id="thRating" title="Sortieren nach Anzahl Bewertungen — wenige Bewertungen deuten oft auf mehr Bedarf hin">Rating <span class="sort-arrow"></span></th>
           <th>Status</th>
+          <th title="Nur befüllt, wenn die Firma bei Google noch gar nicht offen ist, sondern erst an diesem Datum eröffnet (businessStatus FUTURE_OPENING) - kein Gründungsdatum, meistens leer">Eröffnet demnächst</th>
           <th>Website-Check</th>
         </tr>
       </thead>
@@ -985,8 +990,10 @@ function renderLeads(leads) {
       '<td>' + escapeHtml(l.stadt) + '</td>' +
       '<td>' + escapeHtml(l.telefon || '–') + '</td>' +
       '<td class="website">' + (l.website ? '<a href="' + escapeHtml(l.website) + '" target="_blank" rel="noopener">' + escapeHtml(l.website.replace(/^https?:\\/\\//, '')) + '</a>' : '–') + '</td>' +
+      '<td class="maps">' + (l.googleMaps ? '<a href="' + escapeHtml(l.googleMaps) + '" target="_blank" rel="noopener">Karte öffnen</a>' : '–') + '</td>' +
       '<td>' + (l.rating ? l.rating + ' ★ (' + l.ratingCount + ')' : '–') + '</td>' +
       '<td>' + (noSite ? '<span class="badge no-site">Ohne Website</span>' : '<span class="badge has-site">Hat Website</span>') + '</td>' +
+      '<td>' + (l.eroeffnung ? '<span class="badge future-opening" title="Eröffnet erst an diesem Datum, noch nicht in Betrieb">🔜 ' + escapeHtml(l.eroeffnung) + '</span>' : '–') + '</td>' +
       '<td>' + (noSite ? '–' : checkBadge(l.website)) + '</td>' +
       '</tr>';
   }).join('');
