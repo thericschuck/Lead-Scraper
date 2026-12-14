@@ -7,13 +7,16 @@
   "scripts": {
     "start": "node index.js",
     "dry-run": "node index.js --dry-run",
+    "audit": "node index.js --audit",
     "interactive": "node index.js --interactive",
     "web": "node server.js",
     "seed-from-master": "node seedFromMaster.js"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.13.0",
     "dotenv": "^16.4.5",
     "exceljs": "^4.4.0",
-    "node-fetch": "^2.7.0"
+    "node-fetch": "^2.7.0",
+    "playwright": "^1.65.1"
   }
 }

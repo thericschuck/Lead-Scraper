@@ -8,6 +8,15 @@
 const fs = require("fs");
 const path = require("path");
 const { normalizePhone, normalizeWebsite } = require("./matchAkquise");
+const { classifyWebsite } = require("./leadClassify");
+
+// Facebook-/Instagram-/Branchenbuch-URLs werden von normalizeWebsite auf die
+// Plattform-Domain gekürzt ("facebook.com") - als Schlüssel würde dann die
+// ERSTE Firma mit Facebook-Seite alle weiteren als "bekannt" ausblenden.
+// Deshalb zählt die Website nur bei einer eigenen Domain.
+function ownDomain(website) {
+  return classifyWebsite(website) === "eigene" ? normalizeWebsite(website) : null;
+}
 
 const STORE_FILE = path.join("data", "seen-leads.json");
 
@@ -53,7 +62,7 @@ function isSeen(store, { placeId, telefon, website }) {
   if (placeId && store.placeIds.has(placeId)) return true;
   const p = normalizePhone(telefon);
   if (p && store.phones.has(p)) return true;
-  const w = normalizeWebsite(website);
+  const w = ownDomain(website);
   if (w && store.websites.has(w)) return true;
   return false;
 }
@@ -63,7 +72,7 @@ function record(store, { placeId, telefon, website }) {
   if (placeId) store.placeIds.add(placeId);
   const p = normalizePhone(telefon);
   if (p) store.phones.add(p);
-  const w = normalizeWebsite(website);
+  const w = ownDomain(website);
   if (w) store.websites.add(w);
 }
 

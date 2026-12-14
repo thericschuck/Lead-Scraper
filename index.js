@@ -11,6 +11,7 @@ async function main() {
   const isInteractive = process.argv.includes("--interactive");
   const isForce = process.argv.includes("--force");
   const includeClosed = process.argv.includes("--include-closed");
+  const audit = process.argv.includes("--audit");
 
   const settings = isInteractive
     ? await runWizard(config)
@@ -26,6 +27,7 @@ async function main() {
       dryRun: isDryRun,
       force: isForce,
       excludeClosedBusinesses: !includeClosed,
+      auditNewLeads: audit,
     },
     { log: (msg) => console.log(msg) }
   );

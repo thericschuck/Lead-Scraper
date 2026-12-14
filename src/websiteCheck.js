@@ -88,11 +88,11 @@ function friendlyErrorReason(err) {
  * ist nicht garantiert, damit der Aufrufer live streamen kann statt auf
  * die komplette Liste zu warten.
  */
-async function checkWebsites(urls, onResult, concurrency = 5) {
+async function checkWebsites(urls, onResult, concurrency = 5, shouldStop = () => false) {
   const queue = [...urls];
 
   async function worker() {
-    while (queue.length) {
+    while (queue.length && !shouldStop()) {
       const url = queue.shift();
       const result = await checkWebsite(url);
       onResult(result);

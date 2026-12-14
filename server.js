@@ -17,12 +17,18 @@ const path = require("path");
 const fs = require("fs");
 const config = require("./config");
 const { runScrape } = require("./src/runScrape");
-const { readLeadsFromExcel } = require("./src/exportExcel");
+const { readLeadsFromExcel, exportRowsToBuffer } = require("./src/exportExcel");
 const { checkWebsites } = require("./src/websiteCheck");
+const { auditLeads } = require("./src/websiteAudit");
+const { enrichRows } = require("./src/leadEnrich");
+const { computeScore } = require("./src/leadScore");
+const { auditDomain } = require("./src/leadClassify");
+const callStore = require("./src/callStore");
 
 const PORT = process.env.PORT || 3000;
 
 let isRunning = false;
+let isAuditing = false; // nur eine KI-Analyse gleichzeitig (Browser + Audit-Cache-Datei)
 
 const BRAND_DIR = path.join(__dirname, "public", "brand");
 const DATA_DIR = path.join(__dirname, "public", "data");
@@ -85,7 +91,7 @@ const THEMES = {
       brandName: "Schuck Webdesign",
       logoSrc: "/brand/logo.png",
       logoAlt: "Schuck Webdesign",
-      logoHeight: "72px",
+      logoHeight: "120px",
       faviconSrc: "/brand/icon.png",
       fontsHref:
         "https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Fraunces:ital,wght@0,400;0,600;0,900;1,400&display=swap",
@@ -106,7 +112,7 @@ const THEMES = {
       cardShadow: "0 4px 24px rgba(0,0,0,0.25), inset 0 1px 0 rgba(255,255,255,0.06)",
       cardBackdropFilter: "blur(2px) saturate(150%)",
       colors: {
-        bg: "#080808",
+        bg: "#0c0b1a", // tiefes Indigo statt Schwarz, passt zum Akzent
         panel: "rgba(255,255,255,0.03)",
         panelBorder: "rgba(255,255,255,0.08)",
         panelSolid: "rgba(10,10,14,0.95)",
@@ -277,15 +283,17 @@ function renderForm(theme) {
   #stars { position: fixed; inset: 0; z-index: -3; display: block; }
   .atmo-glow {
     position: fixed; inset: 0; z-index: -2; pointer-events: none;
-    background: radial-gradient(ellipse 70% 55% at 50% 48%, rgba(var(--accent-rgb),0.055) 0%, transparent 70%);
+    background:
+      radial-gradient(ellipse 60% 40% at 50% 0%, rgba(var(--accent-rgb),0.22) 0%, transparent 70%),
+      radial-gradient(ellipse 70% 55% at 50% 55%, rgba(var(--accent-rgb),0.07) 0%, transparent 70%);
   }
   .atmo-vignette {
     position: fixed; inset: 0; z-index: -2; pointer-events: none;
-    background: radial-gradient(ellipse 100% 100% at 50% 50%, transparent 35%, rgba(0,0,0,0.55) 100%);
+    background: radial-gradient(ellipse 100% 100% at 50% 50%, transparent 35%, rgba(0,0,0,0.38) 100%);
   }
 
   header.hero { text-align: center; margin-bottom: 40px; }
-  header.hero img { height: ${theme.logoHeight}; width: auto; display: block; }
+  header.hero img { height: ${theme.logoHeight}; width: auto; display: block; margin-left: auto; margin-right: auto; }
   header.hero > img { margin-bottom: 22px; }
   .logo-badge {
     display: inline-flex; align-items: center; justify-content: center;
@@ -324,7 +332,7 @@ function renderForm(theme) {
   label.field-label:first-of-type { margin-top: 0; }
   .field-hint { font-weight: 400; color: var(--text-muted); font-size: 0.78rem; }
 
-  textarea, input[type=number], .combo-input {
+  textarea, input[type=number], #filterInput {
     width: 100%; padding: 11px 13px; border-radius: 10px;
     border: 1px solid var(--panel-border); background: var(--input-bg);
     color: var(--text); font-family: inherit; font-size: 0.92rem;
@@ -336,42 +344,55 @@ function renderForm(theme) {
     box-shadow: 0 0 0 3px var(--accent-soft);
   }
 
-  /* ── Durchsuchbares Multi-Select (Branchen/Orte) ────────────────── */
-  .combo { position: relative; }
-  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-  .chips:empty { display: none; }
-  .chip {
-    display: inline-flex; align-items: center; gap: 5px; padding: 5px 6px 5px 12px;
-    background: var(--accent-soft); border: 1px solid rgba(var(--accent-rgb),0.4);
-    color: var(--text); border-radius: 999px; font-size: 0.82rem; line-height: 1.3;
+  /* ── Mehrfachauswahl (Branchen/Orte): Dropdown mit Checkbox-Liste ──── */
+  .ms { position: relative; }
+  .ms-trigger {
+    all: unset; box-sizing: border-box; width: 100%; display: flex; align-items: center; gap: 10px;
+    padding: 11px 13px; border-radius: 10px; border: 1px solid var(--panel-border);
+    background: var(--input-bg); color: var(--text); font-size: 0.92rem; cursor: pointer;
   }
-  .chip button {
-    all: unset; cursor: pointer; width: 16px; height: 16px; display: flex;
-    align-items: center; justify-content: center; border-radius: 50%;
-    color: var(--text-muted); font-size: 0.85rem;
+  .ms-trigger:focus-visible, .ms.open .ms-trigger { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .ms-count {
+    flex: none; min-width: 26px; text-align: center; padding: 2px 8px; border-radius: 999px;
+    background: var(--accent-soft); color: var(--accent-text); font-size: 0.76rem; font-weight: 700;
   }
-  .chip button:hover { background: var(--hover-overlay); color: var(--text); }
-  .chip.armed { background: var(--accent); border-color: var(--accent); }
-  .chip.armed, .chip.armed button { color: var(--bg); }
-
-  .combo-panel {
+  .ms-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); }
+  .ms-caret { flex: none; color: var(--text-muted); font-size: 0.8rem; }
+  .ms-panel {
     display: none; position: absolute; left: 0; right: 0; top: calc(100% + 6px); z-index: 30;
-    max-height: 300px; overflow-y: auto; background: var(--panel-solid);
-    border: 1px solid var(--panel-border); border-radius: 10px;
+    background: var(--bg); border: 1px solid var(--panel-border); border-radius: 10px;
     backdrop-filter: blur(16px); box-shadow: 0 16px 36px rgba(0,0,0,0.45);
   }
-  .combo-panel.open { display: block; }
-  .combo-panel .group-label {
-    padding: 8px 14px 4px; font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.06em;
-    color: var(--accent); font-weight: 700; position: sticky; top: 0; background: var(--panel-solid);
+  .ms.open .ms-panel { display: block; }
+  .ms-search, .ms-search:focus {
+    display: block; width: 100%; box-sizing: border-box; border: 0; border-bottom: 1px solid var(--panel-border);
+    border-radius: 10px 10px 0 0; background: transparent; padding: 12px 14px; color: var(--text);
+    font: inherit; font-size: 0.9rem; outline: none; box-shadow: none;
   }
-  .combo-panel .option {
-    padding: 9px 14px; font-size: 0.85rem; cursor: pointer; color: var(--text);
+  .ms-actions { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--panel-border); flex-wrap: wrap; }
+  .ms-actions button {
+    all: unset; cursor: pointer; padding: 4px 10px; border-radius: 7px; border: 1px solid var(--panel-border);
+    color: var(--text); font-size: 0.76rem; font-weight: 600;
   }
-  .combo-panel .option .sub { color: var(--text-faint); font-size: 0.74rem; margin-left: 6px; }
-  .combo-panel .option.active, .combo-panel .option:hover { background: var(--accent-soft); }
-  .combo-panel .option-add { color: var(--accent); font-weight: 600; }
-  .combo-panel .empty { padding: 12px 14px; color: var(--text-faint); font-size: 0.82rem; }
+  .ms-actions button:hover { border-color: var(--accent); color: var(--accent); }
+  .ms-actions button:disabled { opacity: 0.4; cursor: not-allowed; border-color: var(--panel-border); color: var(--text); }
+  .ms-actions .ms-hint { margin-left: auto; color: var(--text-faint); font-size: 0.74rem; }
+  .ms-list { max-height: 320px; overflow-y: auto; }
+  .ms-group {
+    display: flex; align-items: center; justify-content: space-between; padding: 8px 14px 4px;
+    position: sticky; top: 0; background: var(--bg); font-size: 0.66rem; text-transform: uppercase;
+    letter-spacing: 0.06em; color: var(--accent); font-weight: 700; z-index: 1;
+  }
+  .ms-group button { all: unset; cursor: pointer; text-transform: none; letter-spacing: 0; font-weight: 600; color: var(--text-muted); font-size: 0.72rem; }
+  .ms-group button:hover { color: var(--accent); }
+  .ms-row { display: flex; align-items: center; gap: 10px; padding: 8px 14px; cursor: pointer; font-size: 0.85rem; color: var(--text); }
+  .ms-row input { flex: none; width: 16px; height: 16px; margin: 0; padding: 0; accent-color: var(--accent); pointer-events: none; }
+  .ms-row .sub { color: var(--text-faint); font-size: 0.74rem; margin-left: 6px; }
+  .ms-row.active, .ms-row:hover { background: var(--accent-soft); }
+  .ms-row.ms-add { color: var(--accent); font-weight: 600; }
+  .ms-empty { padding: 14px; color: var(--text-faint); font-size: 0.82rem; }
+  td.sel, th.sel { width: 34px; padding-right: 0; }
+  td.sel input, th.sel input { accent-color: var(--accent); cursor: pointer; }
 
   .toggle-row {
     display: flex; align-items: center; justify-content: space-between;
@@ -427,6 +448,9 @@ function renderForm(theme) {
   }
 
   #resultsCard { display: none; }
+  /* Ergebnis-Karte breiter als der Formular-Container (900px): die Tabelle hat 14 Spalten
+     (KI-Analyse + Anruf liegen ganz rechts) und soll ohne Quer-Scrollen lesbar sein. */
+  #resultsCard { width: min(1600px, calc(100vw - 60px)); margin-left: 50%; transform: translateX(-50%); }
   .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 22px; }
   @media (max-width: 620px) { .stats { grid-template-columns: 1fr; } }
   .stat {
@@ -445,11 +469,18 @@ function renderForm(theme) {
     transition: border-color 0.15s ease, color 0.15s ease;
   }
   a.btn-outline:hover { border-color: var(--accent); color: var(--accent); }
+  button.btn-outline {
+    display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border-radius: 10px;
+    border: 1px solid var(--panel-border); color: var(--text); background: none; font-family: inherit;
+    font-size: 0.82rem; font-weight: 600; white-space: nowrap; cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease;
+  }
+  button.btn-outline:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 
   .table-wrap { overflow-x: auto; border: 1px solid var(--panel-border); border-radius: 10px; background: var(--table-bg); }
   table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
   thead th {
-    text-align: left; padding: 11px 14px; background: var(--thead-bg);
+    text-align: left; padding: 11px 10px; background: var(--thead-bg);
     color: var(--text-muted); font-size: 0.72rem; text-transform: uppercase;
     letter-spacing: 0.05em; font-weight: 600; position: sticky; top: 0;
     border-bottom: 1px solid var(--panel-border);
@@ -457,12 +488,20 @@ function renderForm(theme) {
   thead th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
   thead th.sortable:hover { color: var(--accent); }
   thead th.sortable .sort-arrow { font-size: 0.9em; opacity: 0.7; }
-  tbody td { padding: 11px 14px; border-bottom: 1px solid rgba(255,255,255,0.07); vertical-align: top; color: var(--text); }
+  tbody td { padding: 11px 10px; border-bottom: 1px solid rgba(255,255,255,0.07); vertical-align: top; color: var(--text); }
   tbody tr:last-child td { border-bottom: none; }
   tbody tr:hover { background: rgba(255,255,255,0.04); }
   tbody tr.prio td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
   td.website a { color: var(--text-muted); text-decoration: none; }
   td.website a:hover { color: var(--accent); }
+  /* Schmale Fenster: unwichtigste Spalten ausblenden (Branche, Karte, Eröffnet demnächst),
+     damit KI-Analyse + Anruf ohne Quer-Scrollen sichtbar bleiben. Spalte 1 = Checkbox. */
+  @media (max-width: 1300px) {
+    table thead th:nth-child(4), table tbody td:nth-child(4),
+    table thead th:nth-child(8), table tbody td:nth-child(8),
+    table thead th:nth-child(11), table tbody td:nth-child(11) { display: none; }
+    tbody tr.detail td { display: table-cell; }
+  }
   .badge {
     display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 0.7rem; font-weight: 600;
   }
@@ -476,12 +515,47 @@ function renderForm(theme) {
   .badge.check-gut { background: var(--status-gut-bg); color: var(--status-gut-text); }
   .badge.check-unklar { background: var(--status-unklar-bg); color: var(--status-unklar-text); }
   .badge.check-schlecht, .badge.check-nicht-erreichbar { background: var(--status-schlecht-bg); color: var(--status-schlecht-text); }
+  .badge.prio-high { background: var(--accent-soft); color: var(--accent-text); }
+  .badge.prio-mid { background: var(--status-unklar-bg); color: var(--status-unklar-text); }
+  .badge.prio-low { background: rgba(255,255,255,0.06); color: var(--text-muted); }
+  .badge.ki { cursor: pointer; }
+  .badge.ki-high { background: var(--status-schlecht-bg); color: var(--status-schlecht-text); }
+  .badge.ki-mid { background: var(--status-unklar-bg); color: var(--status-unklar-text); }
+  .badge.ki-low { background: var(--status-gut-bg); color: var(--status-gut-text); }
+  tbody tr.done { opacity: 0.45; }
+  tbody tr.detail td { background: rgba(255,255,255,0.03); padding: 14px 18px; }
+  .ki-detail { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px 24px; font-size: 0.82rem; line-height: 1.5; }
+  .ki-detail h4 { margin: 0 0 4px; font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); font-weight: 600; }
+  .ki-detail ul { margin: 0; padding-left: 16px; }
+  .ki-detail .hook { grid-column: 1 / -1; padding: 10px 12px; border-radius: 8px; background: var(--accent-soft); color: var(--accent-text); }
+  select.call-select, input.call-note {
+    background: rgba(255,255,255,0.06); border: 1px solid var(--panel-border); color: var(--text);
+    border-radius: 8px; padding: 5px 8px; font-family: inherit; font-size: 0.78rem; width: 100%; min-width: 120px;
+  }
+  input.call-note { margin-top: 5px; }
+  #statusFilter, #kiFilter, #typFilter { width: auto; min-width: 150px; }
   .empty-note { color: var(--text-muted); font-size: 0.88rem; padding: 8px 2px 0; }
 
   .table-actions { display: flex; align-items: center; gap: 14px; margin-top: 14px; flex-wrap: wrap; }
   .table-actions button.btn-outline { background: none; font-family: inherit; cursor: pointer; }
   .table-actions button.btn-outline:disabled { opacity: 0.45; cursor: not-allowed; }
   .check-status { font-size: 0.78rem; color: var(--text-muted); }
+  .audit-box {
+    display: flex; align-items: center; gap: 12px 14px; flex-wrap: wrap; margin-top: 14px; margin-bottom: 16px;
+    padding: 14px 16px; border: 1px solid var(--panel-border); border-radius: 10px; background: var(--stat-bg);
+  }
+  .audit-title { font-weight: 600; font-size: 0.88rem; display: flex; flex-direction: column; gap: 2px; flex: 1 1 240px; min-width: 0; }
+  .audit-scope { font-weight: 400; font-size: 0.76rem; color: var(--text-muted); }
+  .audit-limit { display: flex; align-items: center; gap: 8px; font-size: 0.8rem; color: var(--text-muted); }
+  .audit-limit input[type=number] { width: 84px; padding: 8px 10px; }
+  .audit-box button {
+    font-family: inherit; font-size: 0.82rem; font-weight: 600; cursor: pointer; border-radius: 10px; padding: 9px 16px;
+  }
+  .audit-box .audit-secondary { background: none; color: var(--text); border: 1px solid var(--panel-border); }
+  .audit-box .audit-secondary:hover { border-color: var(--accent); color: var(--accent); }
+  .audit-box .audit-primary { background: var(--accent); color: var(--bg); border: 1px solid var(--accent); }
+  .audit-box button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .audit-box .audit-primary.running { background: none; color: var(--accent); }
 
   .pagination { display: none; align-items: center; justify-content: center; gap: 16px; margin-top: 16px; }
   .pagination #pageInfo { font-size: 0.8rem; color: var(--text-muted); }
@@ -513,20 +587,12 @@ ${theme.showStars ? `<canvas id="stars" aria-hidden="true"></canvas>
   <div class="card">
     <h2>Suchparameter</h2>
 
-    <label class="field-label">Zielgruppen / Branchen <span class="field-hint">(suchen &amp; auswählen, eigene Begriffe gehen auch)</span></label>
-    <div class="combo">
-      <div class="chips" id="branchenChips"></div>
-      <input type="text" class="combo-input" id="branchenInput" placeholder="Branche suchen …" autocomplete="off">
-      <div class="combo-panel" id="branchenPanel"></div>
-    </div>
+    <label class="field-label">Zielgruppen / Branchen <span class="field-hint">(Kategorie oder Suche, eigene Begriffe gehen auch)</span></label>
+    <div class="ms" id="branchenMs"></div>
     <input type="hidden" name="branchen" id="branchenHidden">
 
-    <label class="field-label">Orte <span class="field-hint">(alle deutschen Gemeinden durchsuchbar, eigene Begriffe gehen auch)</span></label>
-    <div class="combo">
-      <div class="chips" id="staedteChips"></div>
-      <input type="text" class="combo-input" id="staedteInput" placeholder="Ort suchen …" autocomplete="off">
-      <div class="combo-panel" id="staedtePanel"></div>
-    </div>
+    <label class="field-label">Orte <span class="field-hint">(Name oder PLZ suchen, eigene Begriffe gehen auch)</span></label>
+    <div class="ms" id="staedteMs"></div>
     <input type="hidden" name="staedte" id="staedteHidden">
 
     <label class="field-label">Umkreis pro Ort <span class="field-hint">(km)</span></label>
@@ -565,6 +631,17 @@ ${theme.showStars ? `<canvas id="stars" aria-hidden="true"></canvas>
       </label>
     </div>
 
+    <div class="toggle-row">
+      <div class="toggle-text">
+        <strong>KI-Analyse neuer Leads</strong>
+        <span>Bewertet bis zu ${config.maxAuditsPerRun} eigene Websites per Playwright + Claude (kostet Anthropic-Tokens)</span>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="auditNew" name="auditNew">
+        <span class="track"></span>
+      </label>
+    </div>
+
     <button type="submit" class="primary" id="startBtn">Lauf starten</button>
   </div>
 </form>
@@ -581,17 +658,53 @@ ${theme.showStars ? `<canvas id="stars" aria-hidden="true"></canvas>
   <h2>✅ Ergebnis</h2>
   <div class="stats">
     <div class="stat"><div class="n" id="statTotal">0</div><div class="l">Neue Leads</div></div>
-    <div class="stat"><div class="n" id="statNoSite">0</div><div class="l">Ohne Website</div></div>
+    <div class="stat"><div class="n" id="statNoSite">0</div><div class="l">Ohne eigene Website</div></div>
     <div class="stat"><div class="n" id="statSite">0</div><div class="l">Mit Website</div></div>
   </div>
   <div class="results-toolbar">
     <input type="text" id="filterInput" placeholder="Filtern nach Firma, Ort, Branche …">
-    <a class="btn-outline" href="/download" id="downloadLink">⬇ Als Excel herunterladen</a>
+    <select id="statusFilter" class="call-select" title="Nach Anruf-Status filtern"></select>
+    <select id="kiFilter" class="call-select" title="Nach KI-Analyse filtern">
+      <option value="">KI: alle</option>
+      <option value="done">KI: analysiert</option>
+      <option value="todo">KI: noch nicht analysiert</option>
+      <option value="high">KI: hoher Bedarf (7–10)</option>
+      <option value="mid">KI: mittlerer Bedarf (4–6)</option>
+      <option value="low">KI: geringer Bedarf (1–3)</option>
+      <option value="error">KI: Fehler</option>
+    </select>
+    <select id="typFilter" class="call-select" title="Nach Website-Typ filtern">
+      <option value="">Website: alle</option>
+      <option value="keine">Keine Website</option>
+      <option value="social">Nur Social/Verzeichnis</option>
+      <option value="eigene">Eigene Website</option>
+    </select>
+    <a class="btn-outline" href="/download-full" id="downloadLink" title="Aktueller Stand inkl. Prio-Score, KI-Analyse und Anruf-Status">⬇ Als Excel herunterladen</a>
+  </div>
+  <div class="table-actions">
+    <button type="button" class="btn-outline" id="checkWebsitesBtn">🔍 Schnell-Check</button>
+    <button type="button" class="btn-outline" id="selAllBtn" title="Alle Leads, die der aktuelle Filter zeigt, auswählen">Alle gefilterten wählen</button>
+    <button type="button" class="btn-outline" id="selClearBtn">Auswahl aufheben</button>
+    <span id="selInfo" class="check-status"></span>
+    <span id="checkStatus" class="check-status"></span>
+  </div>
+  <div class="audit-box">
+    <div class="audit-title">🤖 Website-Auswertung (KI)
+      <span class="audit-scope" id="auditScope"></span>
+    </div>
+    <label class="audit-limit">Anzahl Seiten
+      <input type="number" id="auditLimit" min="1" value="10">
+    </label>
+    <button type="button" class="audit-secondary" id="auditAllBtn" title="Anzahl auf alle noch nicht analysierten Websites setzen">Alle offenen</button>
+    <button type="button" class="audit-primary" id="auditBtn" title="Playwright öffnet jede eigene Website, Claude bewertet sie (kostet Anthropic-Tokens, Ergebnisse werden gecacht). Reihenfolge wie in der Tabelle.">🤖 Auswerten</button>
+    <span id="auditStatus" class="check-status"></span>
   </div>
   <div class="table-wrap">
     <table>
       <thead>
         <tr>
+          <th class="sel"><input type="checkbox" id="selectAll" title="Alle Zeilen dieser Seite (ab)wählen"></th>
+          <th class="sortable" data-key="prio" id="thPrio" title="Prio-Score 0-100: keine/Social-Website, Relaunch-Bedarf (KI), bald eröffnend, Bewertungen, Telefon">Prio <span class="sort-arrow"></span></th>
           <th>Firma</th>
           <th>Branche(n)</th>
           <th>Stadt</th>
@@ -602,14 +715,12 @@ ${theme.showStars ? `<canvas id="stars" aria-hidden="true"></canvas>
           <th>Status</th>
           <th title="Nur befüllt, wenn die Firma bei Google noch gar nicht offen ist, sondern erst an diesem Datum eröffnet (businessStatus FUTURE_OPENING) - kein Gründungsdatum, meistens leer">Eröffnet demnächst</th>
           <th>Website-Check</th>
+          <th class="sortable" data-key="kiScore" title="KI-Relaunch-Bedarf 1-10: HÖHER = die Website ist schlechter = mehr Chance für uns. Klick sortiert; Badge zeigt Schwächen, Aufhänger, Angebote.">KI-Analyse <span class="sort-arrow"></span></th>
+          <th>Anruf</th>
         </tr>
       </thead>
       <tbody id="leadsBody"></tbody>
     </table>
-  </div>
-  <div class="table-actions">
-    <button type="button" class="btn-outline" id="checkWebsitesBtn">🔍 Websites auf dieser Seite prüfen</button>
-    <span id="checkStatus" class="check-status"></span>
   </div>
   <div class="pagination" id="pagination">
     <button type="button" class="btn-outline" id="prevPage">‹ Zurück</button>
@@ -775,166 +886,202 @@ function escapeHtml(s) {
 const INITIAL_BRANCHEN = ${JSON.stringify(theme.defaultBranchen)};
 const INITIAL_STAEDTE = ${JSON.stringify(theme.defaultStaedte)};
 
-function createCombo({ inputEl, chipsEl, panelEl, hiddenEl, data, initial }) {
-  const items = [...initial];
-  let currentOptions = [];
+function createMultiSelect({ root, hiddenEl, data, initial, placeholder, browseAll, maxShown }) {
+  const selected = [...initial];
+  const norm = (s) => String(s || '').trim().toLowerCase();
+  const isSel = (v) => selected.some((x) => norm(x) === norm(v));
+  const inData = new Set(data.map((d) => norm(d.value)));
+  let rows = [];      // aktuell gerenderte Zeilen: { value } oder { custom: true, value }
+  let groups = [];    // Werte pro Gruppen-Kopf (für "Kategorie wählen")
+  let matchAll = [];  // alle Treffer der aktuellen Suche (für "Alle gefundenen wählen")
   let highlighted = -1;
 
-  const norm = (s) => String(s || '').trim().toLowerCase();
-  let deleteArmed = false; // Backspace bei leerem Suchfeld: 1x markiert den letzten Chip, 2x löscht ihn - verhindert versehentliches Wegputzen bereits gewählter Einträge beim Tippen/Korrigieren
+  root.innerHTML =
+    '<button type="button" class="ms-trigger"><span class="ms-count">0</span><span class="ms-summary"></span><span class="ms-caret">▾</span></button>' +
+    '<div class="ms-panel">' +
+      '<input type="text" class="ms-search" placeholder="' + placeholder + '" autocomplete="off">' +
+      '<div class="ms-actions"><button type="button" data-act="all">Alle gefundenen wählen</button><button type="button" data-act="none">Auswahl leeren</button><span class="ms-hint"></span></div>' +
+      '<div class="ms-list"></div>' +
+    '</div>';
+  const trigger = root.querySelector('.ms-trigger');
+  const countEl = root.querySelector('.ms-count');
+  const summaryEl = root.querySelector('.ms-summary');
+  const search = root.querySelector('.ms-search');
+  const list = root.querySelector('.ms-list');
+  const allBtn = root.querySelector('[data-act="all"]');
+  const noneBtn = root.querySelector('[data-act="none"]');
+  const hintEl = root.querySelector('.ms-hint');
 
-  function syncHidden() {
-    hiddenEl.value = items.join(', ');
+  function sync() {
+    hiddenEl.value = selected.join(', ');
+    countEl.textContent = selected.length;
+    summaryEl.textContent = selected.length
+      ? selected.slice(0, 3).join(', ') + (selected.length > 3 ? ' … +' + (selected.length - 3) : '')
+      : 'Nichts ausgewählt';
   }
 
-  function renderChips() {
-    chipsEl.innerHTML = items.map((v, i) =>
-      '<span class="chip' + (deleteArmed && i === items.length - 1 ? ' armed' : '') + '">' + escapeHtml(v) + '<button type="button" data-i="' + i + '" aria-label="Entfernen">×</button></span>'
-    ).join('');
-    chipsEl.querySelectorAll('button').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        deleteArmed = false;
-        items.splice(Number(btn.dataset.i), 1);
-        renderChips();
-        syncHidden();
-      });
-    });
+  function setSelected(value, on) {
+    const i = selected.findIndex((x) => norm(x) === norm(value));
+    if (on && i < 0) selected.push(value);
+    if (!on && i >= 0) selected.splice(i, 1);
   }
 
-  function closePanel() {
-    panelEl.classList.remove('open');
-    panelEl.innerHTML = '';
-    highlighted = -1;
+  function rowHtml(i, label, sub, checked, extraClass) {
+    return '<div class="ms-row' + (extraClass ? ' ' + extraClass : '') + '" data-i="' + i + '">' +
+      '<input type="checkbox" tabindex="-1"' + (checked ? ' checked' : '') + '>' +
+      '<span>' + escapeHtml(label) + (sub ? '<span class="sub">' + escapeHtml(sub) + '</span>' : '') + '</span></div>';
   }
 
-  function addItem(value) {
-    const v = String(value || '').trim();
-    if (!v || items.some((x) => norm(x) === norm(v))) {
-      inputEl.value = '';
-      closePanel();
-      return;
-    }
-    items.push(v);
-    renderChips();
-    syncHidden();
-    inputEl.value = '';
-    closePanel();
-    inputEl.focus();
-  }
-
-  function openPanelWith(query) {
-    const q = norm(query);
-    let matches = !q ? data : data.filter((d) => norm(d.label).includes(q));
-    matches = matches.filter((d) => !items.some((x) => norm(x) === norm(d.value)));
-    matches = matches.slice(0, 60);
-
-    const exact = data.some((d) => norm(d.label) === q || norm(d.value) === q);
-    currentOptions = matches.slice();
-    if (query.trim() && !exact) {
-      currentOptions.unshift({ type: 'add', value: query.trim(), label: query.trim() });
-    }
-
-    if (!currentOptions.length) {
-      panelEl.innerHTML = '<div class="empty">' + (q ? 'Keine Treffer.' : 'Tippen zum Suchen …') + '</div>';
-      panelEl.classList.add('open');
-      highlighted = -1;
-      return;
-    }
-
+  function render() {
+    const q = norm(search.value);
+    const scroll = list.scrollTop;
+    rows = [];
+    groups = [];
     let html = '';
-    let lastGroup = null;
-    currentOptions.forEach((opt, i) => {
-      if (opt.type === 'add') {
-        html += '<div class="option option-add" data-i="' + i + '">+ "' + escapeHtml(opt.value) + '" hinzufügen</div>';
-        lastGroup = null;
-        return;
-      }
-      if (opt.group && opt.group !== lastGroup) {
-        html += '<div class="group-label">' + escapeHtml(opt.group) + '</div>';
-        lastGroup = opt.group;
-      }
-      html += '<div class="option" data-i="' + i + '">' + escapeHtml(opt.label) +
-        (opt.sub ? '<span class="sub">' + escapeHtml(opt.sub) + '</span>' : '') + '</div>';
-    });
-    panelEl.innerHTML = html;
-    panelEl.classList.add('open');
-    highlighted = -1;
-    panelEl.querySelectorAll('.option').forEach((el) => {
-      el.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        addItem(currentOptions[Number(el.dataset.i)].value);
+
+    const matches = data.filter((d) => !q || norm(d.label).includes(q) || norm(d.value).includes(q) || norm(d.sub).includes(q));
+    matchAll = (q || browseAll) ? matches : [];
+
+    if (q || browseAll) {
+      const shown = matches.slice(0, maxShown);
+      let lastGroup = null;
+      shown.forEach((d) => {
+        if (d.group && d.group !== lastGroup) {
+          lastGroup = d.group;
+          const vals = shown.filter((x) => x.group === d.group).map((x) => x.value);
+          groups.push(vals);
+          const allOn = vals.every(isSel);
+          html += '<div class="ms-group"><span>' + escapeHtml(d.group) + '</span>' +
+            (browseAll ? '<button type="button" data-group="' + (groups.length - 1) + '">' + (allOn ? 'Abwählen' : 'Alle wählen') + '</button>' : '') + '</div>';
+        }
+        rows.push({ value: d.value });
+        html += rowHtml(rows.length - 1, d.label, d.sub, isSel(d.value));
       });
-    });
-  }
-
-  function moveHighlight(delta) {
-    const opts = panelEl.querySelectorAll('.option');
-    if (!opts.length) return;
-    highlighted = (highlighted + delta + opts.length) % opts.length;
-    opts.forEach((el, i) => el.classList.toggle('active', i === highlighted));
-    opts[highlighted].scrollIntoView({ block: 'nearest' });
-  }
-
-  inputEl.addEventListener('input', () => {
-    if (deleteArmed) { deleteArmed = false; renderChips(); }
-    openPanelWith(inputEl.value);
-  });
-  inputEl.addEventListener('focus', () => openPanelWith(inputEl.value));
-  inputEl.addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowDown') { e.preventDefault(); moveHighlight(1); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); moveHighlight(-1); }
-    else if (e.key === 'Enter') {
-      e.preventDefault();
-      const opts = panelEl.querySelectorAll('.option');
-      if (highlighted >= 0 && opts[highlighted]) {
-        addItem(currentOptions[Number(opts[highlighted].dataset.i)].value);
-      } else if (inputEl.value.trim()) {
-        addItem(inputEl.value);
+      // Eigene (nicht im Katalog stehende) Einträge, die zur Suche passen
+      const custom = selected.filter((v) => !inData.has(norm(v)) && (!q || norm(v).includes(q)));
+      if (custom.length) {
+        html += '<div class="ms-group"><span>Eigene Einträge</span></div>';
+        custom.forEach((v) => { rows.push({ value: v }); html += rowHtml(rows.length - 1, v, '', true); });
       }
-    } else if (e.key === 'Escape') {
-      if (deleteArmed) { deleteArmed = false; renderChips(); }
-      else closePanel();
-    } else if (e.key === 'Backspace' && !inputEl.value && items.length) {
-      if (deleteArmed) {
-        items.pop();
-        deleteArmed = false;
-        renderChips();
-        syncHidden();
+      if (q && !inData.has(q) && !isSel(search.value.trim()) && !selected.some((v) => norm(v) === q)) {
+        rows.push({ value: search.value.trim(), custom: true });
+        html += rowHtml(rows.length - 1, '+ "' + search.value.trim() + '" als eigenen Begriff hinzufügen', '', false, 'ms-add');
+      }
+      if (!rows.length) html = '<div class="ms-empty">Keine Treffer.</div>';
+      hintEl.textContent = matches.length > maxShown ? maxShown + ' von ' + matches.length + ' angezeigt' : matches.length + ' Treffer';
+    } else {
+      // Ohne Suche (große Kataloge): nur die bisherige Auswahl zeigen
+      if (selected.length) {
+        html += '<div class="ms-group"><span>Ausgewählt (' + selected.length + ')</span></div>';
+        selected.forEach((v) => { rows.push({ value: v }); html += rowHtml(rows.length - 1, v, '', true); });
       } else {
-        deleteArmed = true;
-        renderChips();
+        html = '<div class="ms-empty">Tippen zum Suchen …</div>';
       }
+      hintEl.textContent = '';
+    }
+
+    list.innerHTML = html;
+    list.scrollTop = scroll;
+    highlighted = -1;
+    allBtn.disabled = !(q && matches.length > 0 && matches.length <= 300);
+    allBtn.title = q ? (matches.length > 300 ? 'Zu viele Treffer - Suche eingrenzen' : '') : 'Erst etwas suchen (oder Kategorie wählen)';
+    noneBtn.disabled = !selected.length;
+  }
+
+  function toggleRow(i) {
+    const r = rows[i];
+    if (!r) return;
+    setSelected(r.value, !isSel(r.value));
+    if (r.custom) search.value = '';
+    sync();
+    render();
+  }
+
+  function open() {
+    root.classList.add('open');
+    render();
+    search.focus();
+  }
+  function close() {
+    root.classList.remove('open');
+    search.value = '';
+  }
+
+  trigger.addEventListener('click', () => (root.classList.contains('open') ? close() : open()));
+  document.addEventListener('mousedown', (e) => { if (!root.contains(e.target)) close(); });
+  search.addEventListener('input', render);
+
+  list.addEventListener('mousedown', (e) => e.preventDefault()); // Fokus bleibt im Suchfeld
+  list.addEventListener('click', (e) => {
+    const g = e.target.closest('[data-group]');
+    if (g) {
+      const vals = groups[Number(g.getAttribute('data-group'))] || [];
+      const allOn = vals.every(isSel);
+      vals.forEach((v) => setSelected(v, !allOn));
+      sync();
+      render();
+      return;
+    }
+    const row = e.target.closest('.ms-row');
+    if (row) toggleRow(Number(row.getAttribute('data-i')));
+  });
+
+  allBtn.addEventListener('click', () => { matchAll.forEach((d) => setSelected(d.value, true)); sync(); render(); });
+  noneBtn.addEventListener('click', () => { selected.length = 0; sync(); render(); });
+
+  search.addEventListener('keydown', (e) => {
+    const els = list.querySelectorAll('.ms-row');
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!els.length) return;
+      highlighted = (highlighted + (e.key === 'ArrowDown' ? 1 : -1) + els.length) % els.length;
+      els.forEach((el, i) => el.classList.toggle('active', i === highlighted));
+      els[highlighted].scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (highlighted >= 0 && els[highlighted]) toggleRow(Number(els[highlighted].getAttribute('data-i')));
+      else if (search.value.trim()) {
+        const v = search.value.trim();
+        const hit = data.find((d) => norm(d.value) === norm(v) || norm(d.label) === norm(v));
+        setSelected(hit ? hit.value : v, true);
+        search.value = '';
+        sync();
+        render();
+      }
+    } else if (e.key === 'Escape' || e.key === 'Tab') {
+      close();
     }
   });
-  inputEl.addEventListener('blur', () => {
-    if (deleteArmed) { deleteArmed = false; renderChips(); }
-    setTimeout(closePanel, 150);
-  });
 
-  renderChips();
-  syncHidden();
+  sync();
 }
 
 Promise.all([
   fetch('/data/branchen-typen.json').then((r) => r.json()),
   fetch('/data/gemeinden.json').then((r) => r.json()),
 ]).then(([branchenTypen, gemeinden]) => {
-  createCombo({
-    inputEl: document.getElementById('branchenInput'),
-    chipsEl: document.getElementById('branchenChips'),
-    panelEl: document.getElementById('branchenPanel'),
+  createMultiSelect({
+    root: document.getElementById('branchenMs'),
     hiddenEl: document.getElementById('branchenHidden'),
     data: branchenTypen.map((b) => ({ value: b.de, label: b.de, group: b.categoryDe })),
     initial: INITIAL_BRANCHEN,
+    placeholder: 'Branche suchen …',
+    browseAll: true,
+    maxShown: 600,
   });
 
-  createCombo({
-    inputEl: document.getElementById('staedteInput'),
-    chipsEl: document.getElementById('staedteChips'),
-    panelEl: document.getElementById('staedtePanel'),
+  // Doppelte Gemeindenamen (z.B. "Aach" in 2 Bundesländern) bekommen das Bundesland
+  // angehängt - sonst würden beide Checkbox-Zeilen gemeinsam an-/abgehakt.
+  const nameCount = new Map();
+  gemeinden.forEach((g) => nameCount.set(g.name, (nameCount.get(g.name) || 0) + 1));
+  createMultiSelect({
+    root: document.getElementById('staedteMs'),
     hiddenEl: document.getElementById('staedteHidden'),
-    data: gemeinden.map((g) => ({ value: g.name, label: g.displayName, group: g.bundesland, sub: g.plz })),
+    data: gemeinden.map((g) => ({ value: nameCount.get(g.name) > 1 ? g.name + ' ' + g.bundesland : g.name, label: g.displayName, group: g.bundesland, sub: g.plz })),
     initial: INITIAL_STAEDTE,
+    placeholder: 'Ort oder PLZ suchen …',
+    browseAll: false,
+    maxShown: 80,
   });
 }).catch((err) => {
   console.error('Branchen-/Orte-Katalog konnte nicht geladen werden:', err);
@@ -956,18 +1103,45 @@ const nextPageBtn = document.getElementById('nextPage');
 const thRating = document.getElementById('thRating');
 const checkWebsitesBtn = document.getElementById('checkWebsitesBtn');
 const checkStatus = document.getElementById('checkStatus');
+const auditBtn = document.getElementById('auditBtn');
+const auditLimit = document.getElementById('auditLimit');
+const auditAllBtn = document.getElementById('auditAllBtn');
+const auditScope = document.getElementById('auditScope');
+const auditStatus = document.getElementById('auditStatus');
+const statusFilter = document.getElementById('statusFilter');
+const kiFilter = document.getElementById('kiFilter');
+const typFilter = document.getElementById('typFilter');
+const CALL_STATUSES = ${JSON.stringify(callStore.STATUSES)};
+const expandedKeys = new Set(); // Lead-Keys mit aufgeklappter KI-Detailzeile
+const COLS = 14;
+
+statusFilter.innerHTML = '<option value="">Alle Anruf-Status</option>' +
+  CALL_STATUSES.map((s) => '<option value="' + s + '">' + s + '</option>').join('');
 
 const PAGE_SIZE = 100;
 let allLeads = [];
 let filteredLeads = [];
 let currentPage = 1;
-let sortKey = null; // aktuell nur 'ratingCount' möglich
-let sortDir = 1;
+let sortKey = 'prio'; // 'prio' oder 'ratingCount'
+let sortDir = -1;
 const websiteChecks = new Map(); // website-URL -> Check-Ergebnis (oder {checking:true})
 
+// KI-Zustand eines Leads: 'none' (keine eigene Website / nicht analysiert), 'error', 'done'
+function kiState(l) {
+  const a = l.audit;
+  if (!a) return 'none';
+  if (a.failed && !a.unreachable) return 'error';
+  return 'done';
+}
+function kiScoreOf(l) {
+  return kiState(l) === 'done' ? (Number(l.audit.relaunchBedarf) || 0) : -1;
+}
+function sortValue(l, key) {
+  return key === 'kiScore' ? kiScoreOf(l) : (Number(l[key]) || 0);
+}
 function sortedFilteredLeads() {
   if (!sortKey) return filteredLeads;
-  return [...filteredLeads].sort((a, b) => ((Number(a[sortKey]) || 0) - (Number(b[sortKey]) || 0)) * sortDir);
+  return [...filteredLeads].sort((a, b) => (sortValue(a, sortKey) - sortValue(b, sortKey)) * sortDir);
 }
 
 function checkBadge(website) {
@@ -981,10 +1155,56 @@ function checkBadge(website) {
   return '<span class="badge ' + cls + '" title="' + escapeHtml(result.reason || '') + '">' + icon + ' ' + escapeHtml(verdict) + '</span>';
 }
 
+function prioBadge(l) {
+  const p = l.prio || 0;
+  const cls = p >= 70 ? 'prio-high' : p >= 45 ? 'prio-mid' : 'prio-low';
+  return '<span class="badge ' + cls + '" title="' + escapeHtml((l.prioGruende || []).join(' · ')) + '">' + p + '</span>';
+}
+
+function kiBadge(l) {
+  if (l.websiteTyp !== 'eigene') return '–';
+  const a = l.audit;
+  if (!a) return '<span class="badge check-pending" title="Noch nicht analysiert">–</span>';
+  if (a.failed && !a.unreachable) return '<span class="badge check-schlecht" title="' + escapeHtml(a.error || 'Fehler') + '">⚠ Fehler</span>';
+  const n = a.relaunchBedarf;
+  const cls = n >= 7 ? 'ki-high' : n >= 4 ? 'ki-mid' : 'ki-low';
+  return '<span class="badge ki ' + cls + '" data-toggle="' + escapeHtml(l.key) + '" title="Klicken für Details">🤖 ' + n + '/10 ▾</span>';
+}
+
+function bullets(items) {
+  return (items && items.length) ? '<ul>' + items.map((i) => '<li>' + escapeHtml(i) + '</li>').join('') + '</ul>' : '<span style="color:var(--text-faint)">–</span>';
+}
+
+function detailRow(l) {
+  const a = l.audit;
+  return '<tr class="detail"><td colspan="' + COLS + '"><div class="ki-detail">' +
+    (a.aufhaenger ? '<div class="hook"><h4>Gesprächsaufhänger</h4>' + escapeHtml(a.aufhaenger) + '</div>' : '') +
+    '<div><h4>Schwächen</h4>' + bullets(a.schwaechen) + '</div>' +
+    '<div><h4>Angebots-Ansätze</h4>' + bullets(a.angebot) + '</div>' +
+    '<div><h4>Stärken (nicht kritisieren)</h4>' + bullets(a.staerken) + '</div>' +
+    '<div><h4>Eindruck</h4>' + escapeHtml(a.gesamteindruck || '') +
+      '<br><span style="color:var(--text-muted)">Design: ' + escapeHtml(a.designAlter || '?') + ' · Konfidenz: ' + escapeHtml(a.konfidenz || '?') + '</span>' +
+      (a.ansprechpartner ? '<br><strong>Ansprechpartner:</strong> ' + escapeHtml(a.ansprechpartner) : '') + '</div>' +
+    '</div></td></tr>';
+}
+
+function callCell(l) {
+  const opts = CALL_STATUSES.map((s) => '<option' + (s === l.anrufStatus ? ' selected' : '') + '>' + s + '</option>').join('');
+  return '<select class="call-select" data-key="' + escapeHtml(l.key) + '">' + opts + '</select>' +
+    '<input class="call-note" data-key="' + escapeHtml(l.key) + '" placeholder="Notiz …" value="' + escapeHtml(l.notiz || '') + '">';
+}
+
 function renderLeads(leads) {
   leadsBody.innerHTML = leads.map((l) => {
-    const noSite = l.status === 'KEINE Website';
-    return '<tr class="' + (noSite ? 'prio' : '') + '">' +
+    const noSite = l.status !== 'Hat Website';
+    const statusBadge = l.status === 'KEINE Website'
+      ? '<span class="badge no-site">Ohne Website</span>'
+      : noSite ? '<span class="badge no-site" title="Bei Google ist nur ein Social-Media-/Branchenbuch-Profil als Website hinterlegt">Nur Social/Verz.</span>'
+      : '<span class="badge has-site">Hat Website</span>';
+    const done = l.anrufStatus === 'Kein Interesse';
+    let html = '<tr class="' + (noSite ? 'prio ' : '') + (done ? 'done' : '') + '">' +
+      '<td class="sel"><input type="checkbox" class="row-sel" data-key="' + escapeHtml(l.key) + '"' + (selectedKeys.has(l.key) ? ' checked' : '') + '></td>' +
+      '<td>' + prioBadge(l) + '</td>' +
       '<td>' + escapeHtml(l.firma) + '</td>' +
       '<td>' + escapeHtml(l.branchen) + '</td>' +
       '<td>' + escapeHtml(l.stadt) + '</td>' +
@@ -992,10 +1212,14 @@ function renderLeads(leads) {
       '<td class="website">' + (l.website ? '<a href="' + escapeHtml(l.website) + '" target="_blank" rel="noopener">' + escapeHtml(l.website.replace(/^https?:\\/\\//, '')) + '</a>' : '–') + '</td>' +
       '<td class="maps">' + (l.googleMaps ? '<a href="' + escapeHtml(l.googleMaps) + '" target="_blank" rel="noopener">Karte öffnen</a>' : '–') + '</td>' +
       '<td>' + (l.rating ? l.rating + ' ★ (' + l.ratingCount + ')' : '–') + '</td>' +
-      '<td>' + (noSite ? '<span class="badge no-site">Ohne Website</span>' : '<span class="badge has-site">Hat Website</span>') + '</td>' +
+      '<td>' + statusBadge + '</td>' +
       '<td>' + (l.eroeffnung ? '<span class="badge future-opening" title="Eröffnet erst an diesem Datum, noch nicht in Betrieb">🔜 ' + escapeHtml(l.eroeffnung) + '</span>' : '–') + '</td>' +
-      '<td>' + (noSite ? '–' : checkBadge(l.website)) + '</td>' +
+      '<td>' + (l.websiteTyp === 'eigene' ? checkBadge(l.website) : '–') + '</td>' +
+      '<td>' + kiBadge(l) + '</td>' +
+      '<td>' + callCell(l) + '</td>' +
       '</tr>';
+    if (l.audit && !(l.audit.failed && !l.audit.unreachable) && expandedKeys.has(l.key)) html += detailRow(l);
+    return html;
   }).join('');
   emptyNote.style.display = leads.length ? 'none' : 'block';
 }
@@ -1006,6 +1230,7 @@ function renderPage() {
   currentPage = Math.min(Math.max(1, currentPage), totalPages);
   const start = (currentPage - 1) * PAGE_SIZE;
   renderLeads(list.slice(start, start + PAGE_SIZE));
+  updateActionLabels();
   pageInfo.textContent = 'Seite ' + currentPage + ' / ' + totalPages + ' · ' + list.length + ' Treffer';
   prevPageBtn.disabled = currentPage <= 1;
   nextPageBtn.disabled = currentPage >= totalPages;
@@ -1014,74 +1239,279 @@ function renderPage() {
 
 function applyFilter() {
   const q = filterInput.value.trim().toLowerCase();
-  filteredLeads = !q ? allLeads : allLeads.filter((l) =>
-    (l.firma + ' ' + l.stadt + ' ' + l.branchen).toLowerCase().includes(q)
-  );
+  const st = statusFilter.value;
+  const ki = kiFilter.value;
+  const typ = typFilter.value;
+  filteredLeads = allLeads.filter((l) => {
+    if (q && !(l.firma + ' ' + l.stadt + ' ' + l.branchen).toLowerCase().includes(q)) return false;
+    if (st && l.anrufStatus !== st) return false;
+    if (typ && l.websiteTyp !== typ) return false;
+    if (ki) {
+      const state = kiState(l);
+      const n = kiScoreOf(l);
+      if (ki === 'done' && state !== 'done') return false;
+      if (ki === 'todo' && !(l.websiteTyp === 'eigene' && state === 'none')) return false;
+      if (ki === 'error' && state !== 'error') return false;
+      if (ki === 'high' && !(state === 'done' && n >= 7)) return false;
+      if (ki === 'mid' && !(state === 'done' && n >= 4 && n <= 6)) return false;
+      if (ki === 'low' && !(state === 'done' && n <= 3)) return false;
+    }
+    return true;
+  });
   currentPage = 1;
   renderPage();
 }
 
 filterInput.addEventListener('input', () => { checkStatus.textContent = ''; applyFilter(); });
+statusFilter.addEventListener('change', () => { checkStatus.textContent = ''; applyFilter(); });
+kiFilter.addEventListener('change', () => { checkStatus.textContent = ''; applyFilter(); });
+typFilter.addEventListener('change', () => { checkStatus.textContent = ''; applyFilter(); });
 prevPageBtn.addEventListener('click', () => { currentPage--; checkStatus.textContent = ''; renderPage(); });
 nextPageBtn.addEventListener('click', () => { currentPage++; checkStatus.textContent = ''; renderPage(); });
 
-thRating.addEventListener('click', () => {
-  sortDir = sortKey === 'ratingCount' ? sortDir * -1 : 1;
-  sortKey = 'ratingCount';
-  thRating.querySelector('.sort-arrow').textContent = sortDir === 1 ? '▲' : '▼';
-  currentPage = 1;
+function updateSortArrows() {
+  document.querySelectorAll('th.sortable').forEach((th) => {
+    th.querySelector('.sort-arrow').textContent =
+      th.getAttribute('data-key') === sortKey ? (sortDir === 1 ? '▲' : '▼') : '';
+  });
+}
+
+document.querySelectorAll('th.sortable').forEach((th) => {
+  th.addEventListener('click', () => {
+    const key = th.getAttribute('data-key');
+    // Prio zuerst absteigend (höchste oben), Rating zuerst aufsteigend (wenige Bewertungen oben).
+    sortDir = sortKey === key ? sortDir * -1 : (key === 'prio' || key === 'kiScore' ? -1 : 1);
+    sortKey = key;
+    updateSortArrows();
+    currentPage = 1;
+    renderPage();
+  });
+});
+
+// KI-Detailzeile auf-/zuklappen (Event-Delegation, Tabelle wird oft neu gerendert)
+leadsBody.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-toggle]');
+  if (!el) return;
+  const key = el.getAttribute('data-toggle');
+  if (expandedKeys.has(key)) expandedKeys.delete(key); else expandedKeys.add(key);
   renderPage();
 });
 
-checkWebsitesBtn.addEventListener('click', async () => {
-  const list = sortedFilteredLeads();
-  const start = (currentPage - 1) * PAGE_SIZE;
-  const pageItems = list.slice(start, start + PAGE_SIZE);
-  const urls = [...new Set(pageItems.map((l) => l.website).filter(Boolean))];
+function applyFilterKeepPage() {
+  const page = currentPage;
+  applyFilter();
+  currentPage = page;
+  renderPage();
+}
 
-  if (!urls.length) {
-    checkStatus.textContent = 'Keine Websites auf dieser Seite.';
-    return;
+// Anruf-Status/Notiz speichern (data/call-status.json)
+async function saveCall(key, patch) {
+  allLeads.forEach((l) => { if (l.key === key) Object.assign(l, patch); });
+  const body = { key: key };
+  if (patch.anrufStatus !== undefined) body.status = patch.anrufStatus;
+  if (patch.notiz !== undefined) body.notiz = patch.notiz;
+  try {
+    const res = await fetch('/call-status', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(await res.text());
+  } catch (err) {
+    checkStatus.textContent = 'Anruf-Status nicht gespeichert: ' + err.message;
   }
+}
+leadsBody.addEventListener('change', (e) => {
+  const t = e.target;
+  if (t.classList.contains('call-select')) {
+    saveCall(t.getAttribute('data-key'), { anrufStatus: t.value });
+    // Neu rendern, wenn ein Status-Filter aktiv ist (Zeile fällt ggf. raus) oder die Zeile ausgegraut wird
+    applyFilterKeepPage();
+  } else if (t.classList.contains('call-note')) {
+    saveCall(t.getAttribute('data-key'), { notiz: t.value });
+  }
+});
 
-  checkWebsitesBtn.disabled = true;
+// ── Auswahl + Aktionen auf der ganzen Liste ─────────────────────────────
+// Ohne Haken gelten Schnell-Check und KI-Analyse für ALLE gefilterten Leads
+// (nicht nur die sichtbare Seite), mit Haken nur für die Auswahl.
+const selectedKeys = new Set();
+const selectAll = document.getElementById('selectAll');
+const selAllBtn = document.getElementById('selAllBtn');
+const selClearBtn = document.getElementById('selClearBtn');
+const selInfo = document.getElementById('selInfo');
+const AUDIT_CHUNK = ${config.maxAuditsPerRequest};
+const CHECK_CHUNK = 100;
+let activeAbort = null;
+
+function scopeLeads() {
+  return selectedKeys.size ? allLeads.filter((l) => selectedKeys.has(l.key)) : sortedFilteredLeads();
+}
+function needsAudit(l) {
+  return l.websiteTyp === 'eigene' && (!l.audit || (l.audit.failed && !l.audit.unreachable));
+}
+function uniqueSites(list) {
+  const seen = new Set();
+  return list.filter((l) => {
+    if (l.websiteTyp !== 'eigene' || seen.has(l.website)) return false;
+    seen.add(l.website);
+    return true;
+  });
+}
+
+function updateActionLabels() {
+  const pageRows = sortedFilteredLeads().slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
+  selectAll.checked = pageRows.length > 0 && pageRows.every((l) => selectedKeys.has(l.key));
+  if (activeAbort) return;
+  const scope = scopeLeads();
+  const sites = uniqueSites(scope);
+  const todo = uniqueSites(scope.filter(needsAudit));
+  checkWebsitesBtn.textContent = '🔍 Schnell-Check (' + sites.length + ')';
+  const limit = Math.max(1, parseInt(auditLimit.value, 10) || 1);
+  auditLimit.max = Math.max(1, todo.length);
+  auditBtn.textContent = '🤖 ' + Math.min(limit, todo.length) + ' auswerten';
+  auditBtn.disabled = todo.length === 0;
+  auditScope.textContent = todo.length + ' offen von ' + sites.length + ' Websites · ' +
+    (selectedKeys.size ? 'in der Auswahl' : 'in der aktuellen Liste') + ' · Reihenfolge wie Tabelle';
+  selInfo.textContent = selectedKeys.size
+    ? selectedKeys.size + ' ausgewählt – Aktionen gelten nur dafür'
+    : 'Keine Auswahl – Aktionen gelten für alle ' + filteredLeads.length + ' gefilterten Leads';
+}
+
+auditLimit.addEventListener('input', updateActionLabels);
+auditAllBtn.addEventListener('click', () => {
+  auditLimit.value = Math.max(1, uniqueSites(scopeLeads().filter(needsAudit)).length);
+  updateActionLabels();
+});
+
+leadsBody.addEventListener('change', (e) => {
+  const t = e.target;
+  if (!t.classList.contains('row-sel')) return;
+  if (t.checked) selectedKeys.add(t.getAttribute('data-key')); else selectedKeys.delete(t.getAttribute('data-key'));
+  updateActionLabels();
+});
+selectAll.addEventListener('change', () => {
+  const pageRows = sortedFilteredLeads().slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
+  pageRows.forEach((l) => { if (selectAll.checked) selectedKeys.add(l.key); else selectedKeys.delete(l.key); });
+  renderPage();
+});
+selAllBtn.addEventListener('click', () => { filteredLeads.forEach((l) => selectedKeys.add(l.key)); renderPage(); });
+selClearBtn.addEventListener('click', () => { selectedKeys.clear(); renderPage(); });
+
+async function streamNdjson(url, body, onObj, signal) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: signal,
+  });
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buffer.indexOf('\\n')) >= 0) {
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      if (line) onObj(JSON.parse(line));
+    }
+  }
+}
+
+checkWebsitesBtn.addEventListener('click', async () => {
+  if (activeAbort) { activeAbort.abort(); return; }
+  const urls = uniqueSites(scopeLeads()).map((l) => l.website);
+  if (!urls.length) { checkStatus.textContent = 'Keine Websites im Umfang.'; return; }
+
+  activeAbort = new AbortController();
+  checkWebsitesBtn.textContent = '⏹ Abbrechen';
+  auditBtn.disabled = true;
   urls.forEach((u) => websiteChecks.set(u, { checking: true }));
   renderPage();
   let done = 0;
   checkStatus.textContent = '0 / ' + urls.length + ' geprüft …';
 
   try {
-    const res = await fetch('/check-websites', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ urls }),
-    });
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    for (;;) {
-      const { done: streamDone, value } = await reader.read();
-      if (streamDone) break;
-      buffer += decoder.decode(value, { stream: true });
-      let idx;
-      while ((idx = buffer.indexOf('\\n')) >= 0) {
-        const line = buffer.slice(0, idx).trim();
-        buffer = buffer.slice(idx + 1);
-        if (!line) continue;
-        const result = JSON.parse(line);
-        if (result.url) {
-          websiteChecks.set(result.url, result);
+    for (let i = 0; i < urls.length; i += CHECK_CHUNK) {
+      await streamNdjson('/check-websites', { urls: urls.slice(i, i + CHECK_CHUNK) }, (r) => {
+        if (r.url) {
+          websiteChecks.set(r.url, r);
           done++;
           checkStatus.textContent = done + ' / ' + urls.length + ' geprüft …';
           renderPage();
         }
-      }
+      }, activeAbort.signal);
     }
     checkStatus.textContent = done + ' / ' + urls.length + ' geprüft.';
   } catch (err) {
-    checkStatus.textContent = 'Fehler beim Prüfen: ' + err.message;
+    checkStatus.textContent = err.name === 'AbortError'
+      ? 'Abgebrochen nach ' + done + ' von ' + urls.length + '.'
+      : 'Fehler beim Prüfen: ' + err.message;
+    urls.forEach((u) => { const c = websiteChecks.get(u); if (c && c.checking) websiteChecks.delete(u); });
   } finally {
+    activeAbort = null;
+    auditBtn.disabled = false;
+    renderPage();
+  }
+});
+
+auditBtn.addEventListener('click', async () => {
+  if (activeAbort) { activeAbort.abort(); return; }
+  const open = uniqueSites(scopeLeads().filter(needsAudit));
+  if (!open.length) {
+    auditStatus.textContent = 'Im Umfang gibt es nichts (Neues) zu analysieren.';
+    return;
+  }
+  const limit = Math.max(1, parseInt(auditLimit.value, 10) || 1);
+  const todo = open.slice(0, limit);
+  if (!confirm(todo.length + ' Websites per KI analysieren?\\n\\nPlaywright öffnet jede Seite, Claude bewertet sie (kostet Anthropic-Tokens, dauert ca. 15-30 s pro Website). Läuft in Blöcken à ' + AUDIT_CHUNK + ', Ergebnisse werden gecacht, Abbrechen jederzeit möglich.')) return;
+
+  activeAbort = new AbortController();
+  auditBtn.textContent = '⏹ Abbrechen';
+  auditBtn.classList.add('running');
+  auditBtn.disabled = false;
+  auditLimit.disabled = true;
+  auditAllBtn.disabled = true;
+  checkWebsitesBtn.disabled = true;
+  let done = 0;
+  let failedMsg = '';
+  auditStatus.textContent = 'KI-Analyse läuft … 0 / ' + todo.length;
+
+  try {
+    for (let i = 0; i < todo.length && !failedMsg; i += AUDIT_CHUNK) {
+      const chunk = todo.slice(i, i + AUDIT_CHUNK).map((l) => ({
+        website: l.website, firma: l.firma, branchen: l.branchen, stadt: l.stadt,
+        telefon: l.telefon, ratingCount: l.ratingCount, eroeffnung: l.eroeffnung,
+      }));
+      await streamNdjson('/audit-websites', { leads: chunk }, (r) => {
+        if (r.error) { failedMsg = r.error; return; }
+        if (r.audit) {
+          allLeads.forEach((l) => {
+            if (l.website === r.website) { l.audit = r.audit; l.prio = r.prio; l.prioGruende = r.prioGruende; }
+          });
+          done++;
+          auditStatus.textContent = 'KI-Analyse läuft … ' + done + ' / ' + todo.length;
+          renderPage();
+        }
+      }, activeAbort.signal);
+    }
+    auditStatus.textContent = failedMsg
+      ? 'Fehler: ' + failedMsg + (done ? ' (' + done + ' davor analysiert)' : '')
+      : done + ' Websites analysiert. Klick auf das 🤖-Badge zeigt die Details.';
+  } catch (err) {
+    auditStatus.textContent = err.name === 'AbortError'
+      ? 'Abgebrochen nach ' + done + ' von ' + todo.length + ' (bereits Analysiertes bleibt gespeichert).'
+      : 'Fehler bei der KI-Analyse: ' + err.message;
+  } finally {
+    activeAbort = null;
     checkWebsitesBtn.disabled = false;
+    auditBtn.classList.remove('running');
+    auditLimit.disabled = false;
+    auditAllBtn.disabled = false;
+    renderPage();
   }
 });
 
@@ -1090,14 +1520,17 @@ async function loadResults({ forceShow = false } = {}) {
   if (!res.ok) return;
   allLeads = await res.json();
   websiteChecks.clear();
-  sortKey = null;
-  sortDir = 1;
-  thRating.querySelector('.sort-arrow').textContent = '';
+  sortKey = 'prio';
+  sortDir = -1;
+  updateSortArrows();
+  selectedKeys.clear();
   checkStatus.textContent = '';
   document.getElementById('statTotal').textContent = allLeads.length;
-  document.getElementById('statNoSite').textContent = allLeads.filter(l => l.status === 'KEINE Website').length;
-  document.getElementById('statSite').textContent = allLeads.filter(l => l.status !== 'KEINE Website').length;
+  document.getElementById('statNoSite').textContent = allLeads.filter(l => l.status !== 'Hat Website').length;
+  document.getElementById('statSite').textContent = allLeads.filter(l => l.status === 'Hat Website').length;
   filterInput.value = '';
+  kiFilter.value = '';
+  typFilter.value = '';
   applyFilter();
   if (allLeads.length > 0 || forceShow) {
     resultsCard.style.display = 'block';
@@ -1126,6 +1559,7 @@ form.addEventListener('submit', async (e) => {
     dryRun: fd.get('dryRun') === 'on',
     force: fd.get('force') === 'on',
     excludeClosedBusinesses: fd.get('excludeClosed') === 'on',
+    auditNewLeads: fd.get('auditNew') === 'on',
   };
 
   try {
@@ -1230,11 +1664,38 @@ const server = http.createServer((req, res) => {
     readLeadsFromExcel(latest)
       .then((rows) => {
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify(rows));
+        res.end(JSON.stringify(enrichRows(rows)));
       })
       .catch((err) => {
         res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
         res.end(`Fehler beim Lesen von ${path.basename(latest)}: ${err.message}`);
+      });
+    return;
+  }
+
+  // Aktueller Stand als frisch gebaute Excel: Prio-Score, KI-Analysen und
+  // Anruf-Status sind darin enthalten, auch wenn sie erst NACH dem Lauf
+  // (Web-UI) dazugekommen sind. /download liefert dagegen die Rohdatei.
+  if (req.method === "GET" && parsed.pathname === "/download-full") {
+    const latest = getLatestOutputFile();
+    if (!latest) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Noch keine Datei vorhanden - erst einen Lauf starten.");
+      return;
+    }
+    readLeadsFromExcel(latest)
+      .then((rows) => exportRowsToBuffer(enrichRows(rows)))
+      .then((buf) => {
+        const name = path.basename(latest, path.extname(latest)) + "_aktuell.xlsx";
+        res.writeHead(200, {
+          "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "Content-Disposition": `attachment; filename="${name}"`,
+        });
+        res.end(Buffer.from(buf));
+      })
+      .catch((err) => {
+        res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(`Fehler beim Erzeugen der Excel: ${err.message}`);
       });
     return;
   }
@@ -1280,6 +1741,7 @@ const server = http.createServer((req, res) => {
           dryRun: !!payload.dryRun,
           force: !!payload.force,
           excludeClosedBusinesses: !!payload.excludeClosedBusinesses,
+          auditNewLeads: !!payload.auditNewLeads,
         };
 
         await runScrape(settings, {
@@ -1289,6 +1751,78 @@ const server = http.createServer((req, res) => {
         res.write(`\n❌ Fehler: ${err.message}\n`);
       } finally {
         isRunning = false;
+        res.end();
+      }
+    });
+    return;
+  }
+
+  if (req.method === "POST" && parsed.pathname === "/call-status") {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      try {
+        const payload = JSON.parse(body);
+        const saved = callStore.setCall(payload.key, { status: payload.status, notiz: payload.notiz });
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(saved));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(err.message);
+      }
+    });
+    return;
+  }
+
+  // KI-Website-Analyse (Playwright + Claude) für die übermittelten Leads.
+  // Streamt NDJSON: pro fertiger Website {website, audit, prio, prioGruende, cached}.
+  if (req.method === "POST" && parsed.pathname === "/audit-websites") {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", async () => {
+      res.writeHead(200, {
+        "Content-Type": "application/x-ndjson; charset=utf-8",
+        "Transfer-Encoding": "chunked",
+      });
+
+      if (isAuditing) {
+        res.write(JSON.stringify({ error: "Es läuft bereits eine KI-Analyse. Bitte warten, bis sie fertig ist." }) + "\n");
+        res.end();
+        return;
+      }
+      isAuditing = true;
+      // Browser-Tab zu / "Abbrechen": nach der laufenden Website nicht weitermachen.
+      let aborted = false;
+      res.on("close", () => { aborted = true; });
+
+      try {
+        const payload = JSON.parse(body);
+        const rows = Array.isArray(payload.leads) ? payload.leads : [];
+        const byWebsite = new Map();
+        for (const r of rows) {
+          if (r && auditDomain(r.website) && !byWebsite.has(r.website)) byWebsite.set(r.website, r);
+        }
+        const leads = Array.from(byWebsite.values())
+          .slice(0, config.maxAuditsPerRequest)
+          .map((r) => ({ website: r.website, firma: r.firma, branche: r.branchen, stadt: r.stadt }));
+
+        await auditLeads(leads, (result) => {
+          const row = byWebsite.get(result.website) || {};
+          const { score, gruende } = computeScore(row, result.audit);
+          res.write(
+            JSON.stringify({
+              website: result.website,
+              audit: result.audit,
+              cached: result.cached,
+              prio: score,
+              prioGruende: gruende,
+            }) + "\n"
+          );
+        }, { shouldStop: () => aborted });
+      } catch (err) {
+        res.write(JSON.stringify({ error: err.message }) + "\n");
+      } finally {
+        isAuditing = false;
         res.end();
       }
     });
@@ -1313,9 +1847,11 @@ const server = http.createServer((req, res) => {
           new Set(Array.isArray(payload.urls) ? payload.urls.filter(Boolean) : [])
         ).slice(0, 200);
 
+        let aborted = false;
+        res.on("close", () => { aborted = true; });
         await checkWebsites(urls, (result) => {
-          res.write(JSON.stringify(result) + "\n");
-        });
+          if (!aborted) res.write(JSON.stringify(result) + "\n");
+        }, 5, () => aborted);
       } catch (err) {
         res.write(JSON.stringify({ error: err.message }) + "\n");
       } finally {

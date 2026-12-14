@@ -2,6 +2,8 @@
 const ExcelJS = require("exceljs");
 const path = require("path");
 const fs = require("fs");
+const { statusLabel } = require("./leadClassify");
+const { enrichRows } = require("./leadEnrich");
 
 const HEADER = [
   { header: "Firma", key: "firma", width: 32 },
@@ -16,10 +18,20 @@ const HEADER = [
   { header: "Anzahl Bewertungen", key: "ratingCount", width: 18, style: { numFmt: "0" } },
   { header: "Status", key: "status", width: 18 },
   { header: "Eröffnet demnächst", key: "eroeffnung", width: 20 },
+  // Ab hier: Anreicherung (Prio-Score, KI-Analyse, Anruf-Status). Bewusst am
+  // Ende angehängt, damit ältere Exporte mit nur 12 Spalten lesbar bleiben.
+  { header: "Prio-Score", key: "prio", width: 12, style: { numFmt: "0" } },
+  { header: "KI: Relaunch-Bedarf (1-10)", key: "kiScore", width: 18, style: { numFmt: "0" } },
+  { header: "KI: Schwächen", key: "kiSchwaechen", width: 60 },
+  { header: "KI: Gesprächsaufhänger", key: "kiAufhaenger", width: 60 },
+  { header: "KI: Angebots-Ansätze", key: "kiAngebot", width: 50 },
+  { header: "Ansprechpartner (Impressum)", key: "ansprechpartner", width: 26 },
+  { header: "Anruf-Status", key: "anrufStatus", width: 16 },
+  { header: "Notiz", key: "notiz", width: 36 },
 ];
 
 // Spalten, die als Zahl/Kurzwert eher zentriert als linksbündig wirken.
-const CENTERED_KEYS = new Set(["googleMaps", "rating", "ratingCount", "status", "eroeffnung"]);
+const CENTERED_KEYS = new Set(["googleMaps", "rating", "ratingCount", "status", "eroeffnung", "prio", "kiScore", "anrufStatus"]);
 
 const THIN_BORDER = { style: "thin", color: { argb: "FFD9DDE3" } };
 const CELL_BORDER = {
@@ -76,17 +88,18 @@ function styleDataRows(sheet) {
   }
 }
 
-// Sortiert absteigend nach Anzahl Bewertungen (etablierte Firmen zuerst,
-// gleiche Konvention wie dedupe.js) - Rating und Firmenname als Tiebreaker.
-function sortByRating(entries) {
-  return [...entries].sort((a, b) => {
-    const countDiff = (b.place.userRatingCount || 0) - (a.place.userRatingCount || 0);
+// Sortiert absteigend nach Prio-Score (siehe leadScore.js), bei Gleichstand
+// nach Anzahl Bewertungen (etablierte Firmen zuerst, gleiche Konvention wie
+// dedupe.js) und Rating/Firmenname als weitere Tiebreaker.
+function sortByPrio(rows) {
+  return [...rows].sort((a, b) => {
+    const prioDiff = (b.prio || 0) - (a.prio || 0);
+    if (prioDiff !== 0) return prioDiff;
+    const countDiff = (Number(b.ratingCount) || 0) - (Number(a.ratingCount) || 0);
     if (countDiff !== 0) return countDiff;
-    const ratingDiff = (b.place.rating || 0) - (a.place.rating || 0);
+    const ratingDiff = (Number(b.rating) || 0) - (Number(a.rating) || 0);
     if (ratingDiff !== 0) return ratingDiff;
-    return (a.place.displayName?.text || "").localeCompare(
-      b.place.displayName?.text || ""
-    );
+    return String(a.firma || "").localeCompare(String(b.firma || ""));
   });
 }
 
@@ -113,32 +126,50 @@ function toRow(entry) {
     googleMaps: googleMapsUri ? { text: "Karte öffnen", hyperlink: googleMapsUri } : "",
     rating: p.rating || "",
     ratingCount: p.userRatingCount || 0,
-    status: website ? "Hat Website" : "KEINE Website",
+    status: statusLabel(website),
     eroeffnung: formatOpeningDate(p.openingDate),
   };
 }
 
+// Flacht eine angereicherte Zeile (leadEnrich.js) für die Excel-Spalten ab.
+function toSheetRow(r) {
+  const a = r.audit;
+  return {
+    ...r,
+    kiScore: a && Number.isFinite(a.relaunchBedarf) ? a.relaunchBedarf : "",
+    kiSchwaechen: a && a.schwaechen ? a.schwaechen.join(" • ") : "",
+    kiAufhaenger: a && a.aufhaenger ? a.aufhaenger : "",
+    kiAngebot: a && a.angebot ? a.angebot.join(" • ") : "",
+    ansprechpartner: (a && a.ansprechpartner) || r.ansprechpartner || "",
+  };
+}
+
 /**
- * Schreibt zwei Sheets: "Ohne Website" (Prio) und "Mit Website".
- * Plus ein Übersichts-Sheet mit Zusammenfassung.
+ * Baut die Arbeitsmappe aus bereits angereicherten Zeilen (enrichRows):
+ * "Ohne Website (Prio)" (keine Website ODER nur Social/Verzeichnis), "Mit
+ * Website" und ein Übersichts-Sheet - jeweils nach Prio-Score sortiert.
  */
-async function exportToExcel(entries, outputPath) {
+function buildWorkbook(rows) {
   const workbook = new ExcelJS.Workbook();
   workbook.creator = "Schuck Webdesign - Lead Scraper";
   workbook.created = new Date();
 
-  const ohneWebsite = sortByRating(entries.filter((e) => !e.place.websiteUri));
-  const mitWebsite = sortByRating(entries.filter((e) => e.place.websiteUri));
+  const ohneWebsite = sortByPrio(rows.filter((r) => r.status !== "Hat Website"));
+  const mitWebsite = sortByPrio(rows.filter((r) => r.status === "Hat Website"));
 
   const sheetOhne = workbook.addWorksheet("Ohne Website (Prio)");
   styleHeader(sheetOhne);
-  sheetOhne.addRows(ohneWebsite.map(toRow));
+  sheetOhne.addRows(ohneWebsite.map(toSheetRow));
   styleDataRows(sheetOhne);
 
   const sheetMit = workbook.addWorksheet("Mit Website");
   styleHeader(sheetMit);
-  sheetMit.addRows(mitWebsite.map(toRow));
+  sheetMit.addRows(mitWebsite.map(toSheetRow));
   styleDataRows(sheetMit);
+
+  const keine = rows.filter((r) => r.status === "KEINE Website").length;
+  const social = rows.filter((r) => r.status === "Nur Social/Verzeichnis").length;
+  const analysiert = rows.filter((r) => r.audit && Number.isFinite(r.audit.relaunchBedarf)).length;
 
   const summary = workbook.addWorksheet("Übersicht");
   summary.columns = [
@@ -147,14 +178,26 @@ async function exportToExcel(entries, outputPath) {
   ];
   summary.getRow(1).font = { bold: true };
   summary.addRows([
-    { k: "Gesamt gefundene Firmen", v: entries.length },
-    { k: "Ohne Website", v: ohneWebsite.length },
-    { k: "Mit Website", v: mitWebsite.length },
+    { k: "Gesamt gefundene Firmen", v: rows.length },
+    { k: "Ohne Website (komplett)", v: keine },
+    { k: "Nur Social-Media/Verzeichnis", v: social },
+    { k: "Mit eigener Website", v: mitWebsite.length },
+    { k: "Davon KI-analysiert", v: analysiert },
     { k: "Erstellt am", v: new Date().toLocaleString("de-DE") },
   ]);
+  return workbook;
+}
 
+/** Schreibt neue Treffer (rohe Places-Einträge) als Excel-Datei. */
+async function exportToExcel(entries, outputPath) {
+  const rows = enrichRows(entries.map(toRow));
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  await workbook.xlsx.writeFile(outputPath);
+  await buildWorkbook(rows).xlsx.writeFile(outputPath);
+}
+
+/** Excel als Buffer aus angereicherten Zeilen (Web-UI: Export mit Stand von KI/Anrufen). */
+async function exportRowsToBuffer(rows) {
+  return buildWorkbook(rows).xlsx.writeBuffer();
 }
 
 /**
@@ -197,4 +240,4 @@ async function readLeadsFromExcel(filePath) {
   return rows;
 }
 
-module.exports = { exportToExcel, toRow, readLeadsFromExcel };
+module.exports = { exportToExcel, exportRowsToBuffer, toRow, readLeadsFromExcel };

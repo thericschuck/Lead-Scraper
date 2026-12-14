@@ -173,7 +173,31 @@ module.exports = {
   // keine sinnvollen Cold-Call-Ziele).
   excludeClosedBusinesses: true,
 
+  // Pagination: Text Search (New) liefert pro Seite max. 20 Treffer und
+  // insgesamt max. 60 (3 Seiten). Jede weitere Seite ist ein eigener,
+  // bezahlter Request - 1 = altes Verhalten (nur die ersten 20).
+  maxPagesPerQuery: 3,
+
   apiKey: process.env.GOOGLE_PLACES_API_KEY,
+
+  // ── KI-Website-Analyse (src/websiteAudit.js) ──────────────────────────
+  // Playwright öffnet die EIGENE Website eines Leads (Desktop + Mobil),
+  // Claude bewertet Screenshots + Text. Key über .env (ANTHROPIC_API_KEY).
+  anthropicApiKey: process.env.ANTHROPIC_API_KEY,
+  // Nur nötig, wenn der Key keinem Workspace zugeordnet ist (Fehler "API key is
+  // not scoped to a workspace"): ID des Workspaces, wird als Header
+  // anthropic-workspace-id mitgeschickt. Alternativ einen Workspace-Key anlegen.
+  anthropicWorkspaceId: process.env.ANTHROPIC_WORKSPACE_ID,
+  auditModel: "claude-sonnet-5-5",
+  // Gleichzeitig offene Browser-Seiten (jede ist speicherhungrig).
+  auditConcurrency: 2,
+  // Dieselbe Domain wird so lange nicht erneut (bezahlt) analysiert.
+  auditCacheDays: 90,
+  // Obergrenze KI-Analysen pro Scrape-Lauf mit "KI-Analyse neuer Leads"
+  // (die teuersten Kandidaten - meiste Bewertungen - kommen zuerst dran).
+  maxAuditsPerRun: 25,
+  // Obergrenze pro Klick in der Web-UI.
+  maxAuditsPerRequest: 30,
 
   // Master-Akquise-Datei, aus der seedFromMaster.js bereits bekannte
   // Kontakte (Telefon/Website) einmalig in den Seen-Store importiert.

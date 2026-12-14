@@ -12,6 +12,8 @@ const { exportToExcel } = require("./exportExcel");
 const { geocodeCity } = require("./geocode");
 const seenStore = require("./seenStore");
 const queryLog = require("./queryLog");
+const { auditLeads } = require("./websiteAudit");
+const { auditDomain } = require("./leadClassify");
 
 const PRICE_PER_1000_TEXT_SEARCH_USD = 35; // Text Search "Enterprise" SKU (Stand: developers.google.com/maps/billing-and-pricing/pricing) -
   // unser FieldMask nutzt nationalPhoneNumber/internationalPhoneNumber/websiteUri/businessStatus,
@@ -55,6 +57,8 @@ async function runScrape(settings, { log }) {
     settings.excludeClosedBusinesses !== undefined
       ? !!settings.excludeClosedBusinesses
       : config.excludeClosedBusinesses !== false;
+  const auditNewLeads = !!settings.auditNewLeads;
+  const maxPages = Math.max(1, Math.min(3, config.maxPagesPerQuery || 1));
 
   if (!branchen.length || !staedte.length) {
     throw new Error("Mindestens eine Branche und ein Ort werden gebraucht.");
@@ -86,7 +90,9 @@ async function runScrape(settings, { log }) {
   const skippedCount = totalQueries - toRun.length;
   const staedteToGeocode = Array.from(new Set(toRun.map((q) => q.stadt)));
 
-  const estSearchCostUsd = (toRun.length / 1000) * PRICE_PER_1000_TEXT_SEARCH_USD;
+  // Obergrenze: jede Anfrage kann bis zu maxPages bezahlte Requests auslösen
+  // (Pagination stoppt früh, wenn eine Seite nicht voll ist).
+  const estSearchCostUsd = ((toRun.length * maxPages) / 1000) * PRICE_PER_1000_TEXT_SEARCH_USD;
   const estGeocodeCostUsd =
     (staedteToGeocode.length / 1000) * PRICE_PER_1000_GEOCODING_USD;
 
@@ -95,6 +101,7 @@ async function runScrape(settings, { log }) {
   log(`Orte:            ${staedte.length}`);
   log(`Umkreis pro Ort: ${radiusKm} km`);
   log(`Anfragen gesamt: ${totalQueries}`);
+  log(`Seiten/Anfrage:  bis zu ${maxPages} (je 20 Treffer, jede Seite ein bezahlter Request)`);
   if (skippedCount > 0) {
     log(
       `  davon im Cooldown übersprungen: ${skippedCount} (< ${cooldownDays} Tage seit letzter Suche${
@@ -104,7 +111,7 @@ async function runScrape(settings, { log }) {
     log(`  tatsächlich abgefragt: ${toRun.length}`);
   }
   log(
-    `Geschätzte Kosten: ~$${estSearchCostUsd.toFixed(2)} Text Search + ~$${estGeocodeCostUsd.toFixed(
+    `Geschätzte Kosten (Obergrenze): ~$${estSearchCostUsd.toFixed(2)} Text Search + ~$${estGeocodeCostUsd.toFixed(
       2
     )} Geocoding (nur bei neuen Orten, sonst gecacht) (Richtwerte, Preise auf cloud.google.com/maps-platform prüfen)`
   );
@@ -142,6 +149,7 @@ async function runScrape(settings, { log }) {
 
   const store = seenStore.loadStore();
   const allEntries = [];
+  const searchStats = { requests: 0 };
   let done = 0;
 
   for (const q of planned) {
@@ -163,7 +171,8 @@ async function runScrape(settings, { log }) {
         query,
         config.apiKey,
         config.maxResultsPerQuery,
-        circles[q.stadt]
+        circles[q.stadt],
+        { maxPages, stats: searchStats }
       );
       for (const place of places) {
         allEntries.push({ place, branche: q.branche, stadt: q.stadt });
@@ -225,6 +234,40 @@ async function runScrape(settings, { log }) {
   const gefiltert = neu.length - qualified.length;
   if (gefiltert > 0) {
     log(`Durch Qualitätsfilter raus:    ${gefiltert} (geschlossen)`);
+  }
+
+  // Optional: KI-Analyse der eigenen Websites (kostet Anthropic-Tokens, daher
+  // nur auf Wunsch und gedeckelt). Ergebnisse landen im Audit-Cache und von
+  // dort automatisch im Export (leadEnrich.js).
+  if (auditNewLeads) {
+    const candidates = qualified
+      .filter((e) => auditDomain(e.place.websiteUri))
+      .sort((a, b) => (b.place.userRatingCount || 0) - (a.place.userRatingCount || 0))
+      .slice(0, config.maxAuditsPerRun)
+      .map((e) => ({
+        website: e.place.websiteUri,
+        firma: e.place.displayName?.text,
+        branche: (e.branchen || [e.branche]).join(", "),
+        stadt: e.stadt,
+      }));
+    log(`
+KI-Analyse: ${candidates.length} Websites (Limit ${config.maxAuditsPerRun}) …`);
+    try {
+      let n = 0;
+      const stats = await auditLeads(candidates, (r) => {
+        n++;
+        const a = r.audit;
+        log(
+          `  [${n}/${candidates.length}] ${r.domain}: ` +
+            (a.failed && !a.unreachable
+              ? `Fehler (${a.error})`
+              : `Relaunch-Bedarf ${a.relaunchBedarf}/10${r.cached ? " (aus Cache)" : ""}`)
+        );
+      });
+      log(`KI-Analyse fertig: ${stats.done} neu, ${stats.cached} aus Cache, ${stats.failed} Fehler.`);
+    } catch (err) {
+      log(`⚠️  KI-Analyse abgebrochen: ${err.message} (Export läuft ohne weiter)`);
+    }
   }
 
   const outputPath = timestampedOutputPath();

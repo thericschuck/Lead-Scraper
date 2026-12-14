@@ -40,9 +40,14 @@ src/exportExcel.js      -> Excel-Struktur (3 Sheets: Ohne Website / Mit Website 
 index.js               -> CLI-Einstieg: Wizard oder config.js -> runScrape(). Flags: --dry-run, --interactive
 server.js              -> lokale Web-UI (nur Node's "http", kein Express/keine neue Library):
                           Formular -> POST /run streamt Live-Log -> /download liefert die xlsx.
-                          Branchen/Orte-Felder sind durchsuchbare Multi-Select-Comboboxen (vanilla JS,
-                          kein Library), gefüttert aus public/data/*.json; Auswahl landet als
+                          Branchen/Orte-Felder sind Dropdowns mit Checkbox-Liste (createMultiSelect, vanilla JS,
+                          kein Library): Suche, "Alle gefundenen wählen", "Auswahl leeren", bei Branchen
+                          zusätzlich "Kategorie wählen". Gefüttert aus public/data/*.json; Auswahl landet als
                           kommagetrennter String in einem Hidden-Input - Formular-Submit unverändert.
+                          Doppelte Gemeindenamen bekommen das Bundesland angehängt ("Aach Baden-Württemberg").
+                          Ergebnis-Tabelle: Checkbox-Spalte; Schnell-Check und KI-Analyse gelten für die
+                          Auswahl, ohne Auswahl für ALLE gefilterten Leads (nicht nur die Seite), laufen in
+                          Blöcken und sind abbrechbar (Server stoppt via res "close").
                           Web-UI zeigt außerdem den zuletzt exportierten Stand direkt als Tabelle
                           (GET /leads.json liest die neueste Datei im output-Ordner zurück, siehe
                           getLatestOutputFile) inkl. Sortierung nach
@@ -71,6 +76,24 @@ public/data/gemeinden.json -> alle ~10.900 deutschen Gemeinden (Name, Bundesland
                           generieren (aktuelle Quartalsausgabe unter destatis.de/.../GVAuszugQ/
                           herunterladen, mit exceljs parsen: Satzart "60" = Gemeinde-Zeile mit
                           vollständigen Daten, "10" = Bundesland-Kopfzeile für die Zuordnung).
+src/websiteAudit.js    -> KI-Website-Analyse: Playwright öffnet die EIGENE Website eines Leads (Desktop+Mobil-
+                          Screenshot, Technik-Fakten, Impressum), Claude (config.auditModel, strukturierte Ausgabe
+                          per output_config.format - erzwungenes tool_choice lehnt Sonnet 5.5 ab) liefert Relaunch-Bedarf 1-10, Schwächen, Gesprächsaufhänger,
+                          Angebots-Ansätze, Ansprechpartner. Tote Websites -> Bedarf 10 ohne KI-Kosten.
+                          Cache pro Domain in data/website-audits.json (src/auditStore.js, 90 Tage).
+                          Braucht ANTHROPIC_API_KEY in .env + einmalig `npx playwright install chromium`.
+                          Auslöser: Web-UI-Button "KI-Analyse für diese Seite", Toggle im Formular oder
+                          CLI `npm run audit` (max. config.maxAuditsPerRun pro Lauf).
+src/leadClassify.js    -> Website-Typ: keine | social | verzeichnis | eigene. Facebook/Instagram/Branchenbuch
+                          zählt als "Nur Social/Verzeichnis" (= Lead ohne eigene Website). seenStore nutzt
+                          Website-Schlüssel nur für "eigene" (sonst blendet die erste facebook.com-Firma alle
+                          weiteren aus). leadKey() = stabiler Schlüssel (Telefon/Domain) für Anruf-Status.
+src/leadScore.js       -> Prio-Score 0-100 (keine/Social-Website, KI-Relaunch-Bedarf, bald eröffnend,
+                          Bewertungen, ohne Telefon = Abzug). Gewichte stehen offen im File.
+src/leadEnrich.js      -> reichert Excel-Zeilen an (Typ, Score, Audit-Cache, Anruf-Status); genutzt von
+                          /leads.json UND Excel-Export, damit beide denselben Stand zeigen.
+src/callStore.js       -> Anruf-Status + Notiz pro Lead (data/call-status.json), Web-UI-Spalte "Anruf".
+                          GET /download-full baut die Excel mit aktuellem Stand (KI + Anruf-Status) neu.
 seedFromMaster.js       -> einmaliger Import: Akquise-Master-Datei -> Seen-Store (npm run seed-from-master)
 ```
 
@@ -102,10 +125,9 @@ nur 3 Dependencies.
 
 ## Typische Erweiterungen, die anfallen könnten
 - **Neue Branche/Stadt:** nur `config.js` ändern, kein Code-Touch nötig
-- **Pagination für >20 Treffer pro Query:** Places API (New) Text Search
-  unterstützt `pageToken` in der Response — bisher nicht implementiert, da
-  20 Treffer pro Branche×Stadt meist ausreichen; bei Bedarf in
-  `placesClient.js` ergänzen
+- **Pagination:** implementiert (`placesClient.js`, `config.maxPagesPerQuery`, max. 3 Seiten = 60
+  Treffer). Jede Seite ist ein bezahlter Request - die Kostenschätzung in `runScrape.js`
+  zeigt die Obergrenze, das Log danach die tatsächlichen Requests. `maxPagesPerQuery: 1` = altes Verhalten.
 - **CRM-Export statt Excel:** eigenes Modul in `src/`, `exportExcel.js` als
   Vorlage für Struktur nehmen, nicht anfassen
 - **Filterung nach Google Rating (z.B. nur <4.0 Sterne = mehr Opportunity):**
